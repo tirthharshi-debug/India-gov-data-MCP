@@ -112,6 +112,38 @@ class TestClientHardening:
         with pytest.raises(RuntimeError, match="Non-JSON response"):
             await _request_with_retry(mock_http, "/resource/r1", {"api-key": "secret"}, retries=0)
 
+    async def test_blank_timeout_exception_includes_class_name(self) -> None:
+        mock_http = AsyncMock()
+        mock_http.get.side_effect = httpx.ReadTimeout("")
+
+        with pytest.raises(RuntimeError, match="ReadTimeout"):
+            await _request_with_retry(mock_http, "/lists", {"api-key": "secret"}, retries=0)
+
+    async def test_search_catalog_api_default_lists_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DATA_GOV_API_KEY", "test-key")
+        captured: dict[str, Any] = {}
+
+        class DummyCM:
+            async def __aenter__(self) -> Any:
+                return object()
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+        def fake_build_client(timeout: Any = None) -> DummyCM:
+            captured["timeout"] = timeout
+            return DummyCM()
+
+        with (
+            patch.object(client, "_build_client", side_effect=fake_build_client),
+            patch.object(client, "_request_with_retry", new=AsyncMock(return_value={"records": []})),
+        ):
+            await client.search_catalog_api("agri", limit=100)
+
+        assert captured["timeout"].read == 45.0
+
     async def test_fetch_all_records_concurrent_and_preserves_partial(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

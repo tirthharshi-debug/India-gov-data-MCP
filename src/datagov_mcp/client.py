@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.data.gov.in"
 PAGE_SIZE = 100  # API hard-limit per request
 DEFAULT_TIMEOUT = httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=8.0)
+CATALOG_LISTS_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0)
 MAX_RETRIES = 1
 BACKOFF_FACTOR = 1.5
 MAX_RETRY_AFTER = 10.0
@@ -60,6 +61,13 @@ class MissingApiKeyError(EnvironmentError):
 def _redact_secrets(text: str) -> str:
     """Replace any ``api-key=...`` query parameter value with ``REDACTED``."""
     return _API_KEY_PARAM_RE.sub(r"\1REDACTED", text)
+
+
+def _format_exception(exc: BaseException) -> str:
+    """Format an exception with its class name and redacted message (never blank)."""
+    msg = _redact_secrets(str(exc)).strip()
+    exc_type = type(exc).__name__
+    return f"{exc_type}: {msg}" if msg else exc_type
 
 
 def _api_key() -> str:
@@ -135,7 +143,7 @@ async def _request_with_retry(
             return payload
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            last_message = _redact_secrets(str(exc))
+            last_message = _format_exception(exc)
             if status in _NON_RETRYABLE_STATUS:
                 logger.error("Non-retryable HTTP %d on %s: %s", status, path, last_message)
                 raise RuntimeError(
@@ -164,7 +172,7 @@ async def _request_with_retry(
                     "Request %s failed after %d attempts: %s", path, total_attempts, last_message
                 )
         except (httpx.TransportError, httpx.TimeoutException, RuntimeError) as exc:
-            last_message = _redact_secrets(str(exc))
+            last_message = _format_exception(exc)
             if attempt < total_attempts:
                 wait = BACKOFF_FACTOR ** attempt
                 logger.warning(
@@ -285,7 +293,7 @@ async def fetch_all_records(
                     "Partial pagination failure on %s offset=%d: %s",
                     path,
                     offset,
-                    _redact_secrets(str(res)),
+                    _format_exception(res),
                 )
             else:
                 ordered_pages.append(res)
@@ -311,13 +319,14 @@ async def search_catalog_api(
     *,
     offset: int = 0,
     limit: int = 10,
-    timeout: float = 5.0,
+    timeout: httpx.Timeout | float | None = None,
     retries: int = 0,
 ) -> dict[str, Any]:
     """Search the data.gov.in catalog listing API for datasets matching
     *query*.
 
-    Returns the raw JSON payload with matched catalog entries.
+    Uses a longer default read timeout (``CATALOG_LISTS_TIMEOUT``, 45s read)
+    so larger ``/lists`` pages (``limit=50``/``100``) do not time out prematurely.
     """
     params: dict[str, Any] = {
         "api-key": _api_key(),
@@ -326,7 +335,12 @@ async def search_catalog_api(
         "offset": offset,
         "limit": min(limit, PAGE_SIZE),
     }
-    async with _build_client(timeout=httpx.Timeout(timeout)) as client:
+    effective_timeout = (
+        CATALOG_LISTS_TIMEOUT
+        if timeout is None
+        else (httpx.Timeout(timeout) if isinstance(timeout, (int, float)) else timeout)
+    )
+    async with _build_client(timeout=effective_timeout) as client:
         return await _request_with_retry(client, "/lists", params, retries=retries)
 
 
