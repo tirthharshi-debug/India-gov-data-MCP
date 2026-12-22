@@ -13,18 +13,31 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any, Literal
 
 import duckdb
 
-from datagov_mcp.normalizer import normalize_record_keys, normalize_geo_in_records
+from datagov_mcp.normalizer import normalize_geo_in_records, normalize_records_keys
 
 logger = logging.getLogger(__name__)
 
 ALLOWED_OPS = {"sum", "avg", "min", "max", "count"}
 OperationType = Literal["sum", "avg", "min", "max", "count"]
+DUCKDB_MEMORY_LIMIT = "256MB"
+DUCKDB_THREADS = 2
+MAX_JOIN_OUTPUT_ROWS = 5000
+MAX_DIAGNOSTIC_KEYS = 50
+
+
+def _connect_duckdb() -> duckdb.DuckDBPyConnection:
+    """Open an in-memory DuckDB connection bounded for 512 MB containers."""
+    con = duckdb.connect(":memory:")
+    con.execute(f"SET memory_limit='{DUCKDB_MEMORY_LIMIT}'")
+    con.execute(f"SET threads={DUCKDB_THREADS}")
+    return con
 
 
 # ---------------------------------------------------------------------------
@@ -32,20 +45,58 @@ OperationType = Literal["sum", "avg", "min", "max", "count"]
 # ---------------------------------------------------------------------------
 
 
+_NA_MARKERS = {
+    "",
+    "na",
+    "n/a",
+    "n.a.",
+    "nd",
+    "n.d.",
+    "nil",
+    "null",
+    "none",
+    "-",
+    "--",
+    "\u2014",
+    "not available",
+    "nan",
+    "inf",
+    "-inf",
+}
+_CURRENCY_RE = re.compile(r"(?i)(?:rs\.?|inr|[\u20b9$\u20ac\u00a3])")
+
+
 def _coerce_numeric(records: list[dict[str, Any]], column: str) -> list[dict[str, Any]]:
-    """Best-effort coerce *column* values to float, stripping commas."""
+    """Return new record dicts with *column* coerced to finite float or None.
+
+    Does not mutate caller-supplied dicts. Strips commas, currency symbols,
+    and trailing ``%`` signs, and converts common NA markers to ``None``.
+    """
+    out: list[dict[str, Any]] = []
     for rec in records:
-        val = rec.get(column)
-        if val is None:
-            continue
-        if isinstance(val, (int, float)):
-            continue
-        cleaned = str(val).replace(",", "").replace(" ", "").strip()
-        try:
-            rec[column] = float(cleaned)
-        except ValueError:
-            rec[column] = None
-    return records
+        copied = dict(rec)
+        val = copied.get(column)
+        if val is None or isinstance(val, bool):
+            copied[column] = None
+        elif isinstance(val, (int, float)):
+            copied[column] = float(val) if math.isfinite(val) else None
+        else:
+            raw_str = str(val).strip()
+            if raw_str.lower() in _NA_MARKERS:
+                copied[column] = None
+            else:
+                cleaned = _CURRENCY_RE.sub("", raw_str)
+                cleaned = cleaned.replace(",", "").replace(" ", "").rstrip("%").strip()
+                if cleaned.lower() in _NA_MARKERS:
+                    copied[column] = None
+                else:
+                    try:
+                        parsed = float(cleaned)
+                        copied[column] = parsed if math.isfinite(parsed) else None
+                    except ValueError:
+                        copied[column] = None
+        out.append(copied)
+    return out
 
 
 _IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -105,11 +156,18 @@ def _load_table(
 
 
 def _fetch_dicts(cur: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
-    """Fetch all rows from the executed DuckDB cursor as a list of dicts."""
+    """Fetch all rows from the executed DuckDB cursor as JSON-safe dicts."""
     if not cur.description:
         return []
     cols = [desc[0] for desc in cur.description]
-    return [dict(zip(cols, row)) for row in cur.fetchall()]
+    rows: list[dict[str, Any]] = []
+    for row in cur.fetchall():
+        clean_row = {
+            c: (None if isinstance(v, float) and not math.isfinite(v) else v)
+            for c, v in zip(cols, row)
+        }
+        rows.append(clean_row)
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -120,130 +178,140 @@ def _fetch_dicts(cur: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
 def aggregate(
     records: list[dict[str, Any]],
     group_by: str | list[str],
-    metric_column: str,
+    metric_column: str | None = None,
     operation: OperationType = "sum",
+    *,
+    top_n: int | None = None,
+    order: Literal["asc", "desc"] = "desc",
 ) -> list[dict[str, Any]]:
     """Load *records* into DuckDB and compute an aggregation.
 
-    Parameters
-    ----------
-    records : list[dict]
-        Row data (already normalized keys recommended).
-    group_by : str or list[str]
-        Column(s) to ``GROUP BY``.
-    metric_column : str
-        The numeric column to aggregate.
-    operation : str
-        One of ``sum``, ``avg``, ``min``, ``max``, ``count``.
-
-    Returns
-    -------
-    list[dict]
-        Result rows with group-by columns and the computed metric.
-
-    Raises
-    ------
-    ValueError
-        If *operation* is not in the allowed set or columns are missing.
+    Normalizes column keys and Indian State/District names before grouping so
+    variants like ``"Orissa"`` / ``"Odisha"`` or ``"Bangalore"`` / ``"Bengaluru"``
+    merge into the same group.
     """
     op = operation.lower().strip()
     if op not in ALLOWED_OPS:
         raise ValueError(f"Unsupported operation '{operation}'. Use one of: {ALLOWED_OPS}")
 
+    order_sql = order.lower().strip()
+    if order_sql not in {"asc", "desc"}:
+        raise ValueError(f"Unsupported order '{order}'. Use 'asc' or 'desc'.")
+
     if isinstance(group_by, str):
-        group_by = [group_by]
+        group_cols = [c.strip() for c in group_by.split(",") if c.strip()]
+    else:
+        group_cols = [c.strip() for c in group_by if c and c.strip()]
+
+    if not group_cols:
+        raise ValueError("group_by must contain at least one column name.")
 
     if not records:
         return []
 
-    # Normalize keys
-    records = [normalize_record_keys(r) for r in records]
-    metric_column = metric_column.strip()
+    # Normalize keys consistently across all rows, then canonicalize geography
+    records, _, _ = normalize_records_keys(records)
+    records = normalize_geo_in_records(records)
 
-    # Validate columns exist
-    sample_keys = set(records[0].keys())
-    for col in group_by:
+    metric_col = metric_column.strip() if metric_column else None
+
+    # Validate columns exist across all rows (not just row 0)
+    sample_keys = {k for r in records for k in r.keys()}
+    for col in group_cols:
         if col not in sample_keys:
             raise ValueError(
                 f"group_by column '{col}' not found. Available: {sorted(sample_keys)}"
             )
-    if metric_column not in sample_keys and op != "count":
-        raise ValueError(
-            f"metric_column '{metric_column}' not found. Available: {sorted(sample_keys)}"
-        )
-
-    # Coerce metric to numeric
     if op != "count":
-        records = _coerce_numeric(records, metric_column)
+        if not metric_col:
+            raise ValueError(f"metric_column is required for operation '{op}'.")
+        if metric_col not in sample_keys:
+            raise ValueError(
+                f"metric_column '{metric_col}' not found. Available: {sorted(sample_keys)}"
+            )
+        records = _coerce_numeric(records, metric_col)
 
-    # Build DuckDB query
-    con = duckdb.connect(":memory:")
+    limit_clause = ""
+    sql_params: list[Any] = []
+    if top_n is not None:
+        limit_val = int(top_n)
+        if limit_val < 1:
+            raise ValueError("top_n must be >= 1.")
+        limit_clause = " LIMIT ?"
+        sql_params.append(limit_val)
+
+    # Build DuckDB query with container-safe memory/thread limits
+    con = _connect_duckdb()
     try:
         _load_table(con, "data", records)
 
-        group_cols_sql = ", ".join(_safe_identifier(c) for c in group_by)
+        group_cols_sql = ", ".join(_safe_identifier(c) for c in group_cols)
         if op == "count":
             agg_expr = "COUNT(*)"
         else:
-            agg_expr = f"{op.upper()}({_safe_identifier(metric_column)})"
+            agg_expr = f"{op.upper()}({_safe_identifier(metric_col or '')})"
 
         sql = (
             f"SELECT {group_cols_sql}, {agg_expr} AS result "  # nosec B608
             f"FROM data "
             f"GROUP BY {group_cols_sql} "
-            f"ORDER BY result DESC"
+            f"ORDER BY result {order_sql.upper()} NULLS LAST"
+            f"{limit_clause}"
         )
         logger.debug("DuckDB SQL: %s", sql)
-        cur = con.execute(sql)
+        cur = con.execute(sql, sql_params) if sql_params else con.execute(sql)
         return _fetch_dicts(cur)
     finally:
         con.close()
 
 
-def geographic_join(
+def geographic_join_with_diagnostics(
     records_a: list[dict[str, Any]],
     records_b: list[dict[str, Any]],
     geo_level: str = "state",
-) -> list[dict[str, Any]]:
-    """Join two datasets on normalized geographic columns.
-
-    Parameters
-    ----------
-    records_a, records_b : list[dict]
-        Row data from two different resources.
-    geo_level : str
-        ``"state"`` or ``"district"`` — which geographic level to join on.
-
-    Returns
-    -------
-    list[dict]
-        Inner-joined result rows with columns from both datasets
-        (suffixed ``_a`` / ``_b`` where names overlap).
-    """
+    *,
+    max_output_rows: int = MAX_JOIN_OUTPUT_ROWS,
+) -> dict[str, Any]:
+    """Join two datasets on normalized geography with Cartesian row caps and
+    unmatched-key diagnostics."""
     if not records_a or not records_b:
-        return []
+        return {
+            "joined_records": [],
+            "truncated": False,
+            "max_output_rows": max_output_rows,
+            "matched_keys": [],
+            "unmatched_a": [],
+            "unmatched_b": [],
+            "unmatched_a_count": 0,
+            "unmatched_b_count": 0,
+        }
 
-    # Normalize keys
-    records_a = [normalize_record_keys(r) for r in records_a]
-    records_b = [normalize_record_keys(r) for r in records_b]
-
-    # Normalize geographic values
+    records_a, _, _ = normalize_records_keys(records_a)
+    records_b, _, _ = normalize_records_keys(records_b)
     records_a = normalize_geo_in_records(records_a)
     records_b = normalize_geo_in_records(records_b)
 
-    # Detect join column
     geo_level = geo_level.lower().strip()
     join_col_a = _detect_geo_col(records_a, geo_level)
     join_col_b = _detect_geo_col(records_b, geo_level)
 
     if not join_col_a or not join_col_b:
+        cols_a_all = sorted({k for r in records_a for k in r.keys()})
+        cols_b_all = sorted({k for r in records_b for k in r.keys()})
         raise ValueError(
             f"Could not detect a '{geo_level}' column in one or both datasets. "
-            f"Dataset A columns: {sorted(records_a[0].keys())}; "
-            f"Dataset B columns: {sorted(records_b[0].keys())}"
+            f"Dataset A columns: {cols_a_all}; "
+            f"Dataset B columns: {cols_b_all}"
         )
 
-    con = duckdb.connect(":memory:")
+    keys_a = {str(r[join_col_a]) for r in records_a if r.get(join_col_a) not in (None, "")}
+    keys_b = {str(r[join_col_b]) for r in records_b if r.get(join_col_b) not in (None, "")}
+    matched_all = sorted(keys_a & keys_b)
+    unmatched_a_all = sorted(keys_a - keys_b)
+    unmatched_b_all = sorted(keys_b - keys_a)
+
+    cap = max(1, int(max_output_rows))
+    con = _connect_duckdb()
     try:
         cols_a = _load_table(con, "a", records_a)
         cols_b = _load_table(con, "b", records_b)
@@ -263,18 +331,45 @@ def geographic_join(
 
         sql = (
             f"SELECT {select_sql} FROM a "  # nosec B608
-            f"INNER JOIN b ON a.{join_a} = b.{join_b}"
+            f"INNER JOIN b ON a.{join_a} = b.{join_b} "
+            f"LIMIT ?"
         )
         logger.debug("DuckDB join SQL: %s", sql)
-        cur = con.execute(sql)
-        return _fetch_dicts(cur)
+        cur = con.execute(sql, [cap + 1])
+        rows = _fetch_dicts(cur)
+        truncated = len(rows) > cap
+        if truncated:
+            rows = rows[:cap]
+        return {
+            "joined_records": rows,
+            "truncated": truncated,
+            "max_output_rows": cap,
+            "matched_keys": matched_all[:MAX_DIAGNOSTIC_KEYS],
+            "unmatched_a": unmatched_a_all[:MAX_DIAGNOSTIC_KEYS],
+            "unmatched_b": unmatched_b_all[:MAX_DIAGNOSTIC_KEYS],
+            "unmatched_a_count": len(unmatched_a_all),
+            "unmatched_b_count": len(unmatched_b_all),
+        }
     finally:
         con.close()
 
 
+def geographic_join(
+    records_a: list[dict[str, Any]],
+    records_b: list[dict[str, Any]],
+    geo_level: str = "state",
+    *,
+    max_output_rows: int = MAX_JOIN_OUTPUT_ROWS,
+) -> list[dict[str, Any]]:
+    """Join two datasets on normalized geographic columns and return rows."""
+    return geographic_join_with_diagnostics(
+        records_a, records_b, geo_level=geo_level, max_output_rows=max_output_rows
+    )["joined_records"]
+
+
 def _detect_geo_col(records: list[dict[str, Any]], level: str) -> str | None:
     """Find the best column name matching *level* ('state' or 'district')."""
-    keys = list(records[0].keys()) if records else []
+    keys = list(dict.fromkeys(k for r in records for k in r.keys())) if records else []
 
     # Exact matches first
     for k in keys:
@@ -360,7 +455,7 @@ def export_records(
 
     path = _validate_export_path(output_path, fmt_clean)
 
-    normalized = [normalize_record_keys(r) for r in records]
+    normalized, _, _ = normalize_records_keys(records)
     normalized = normalize_geo_in_records(normalized)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -378,7 +473,7 @@ def export_records(
     elif fmt_clean == "parquet":
         if not normalized:
             raise ValueError("Cannot export 0 records to Parquet format.")
-        con = duckdb.connect(":memory:")
+        con = _connect_duckdb()
         try:
             _load_table(con, "export_data", normalized)
             escaped = str(path.resolve()).replace("'", "''")
@@ -391,4 +486,40 @@ def export_records(
         "format": fmt_clean,
         "rows_exported": len(normalized),
         "file_size_bytes": path.stat().st_size,
+    }
+
+
+def render_records_inline(
+    records: list[dict[str, Any]],
+    fmt: str = "csv",
+) -> dict[str, Any]:
+    """Serialize normalized *records* as inline CSV or JSON (for remote HTTP mode)."""
+    import io
+
+    fmt_clean = fmt.lower().strip()
+    if fmt_clean not in {"csv", "json"}:
+        raise ValueError(
+            "Remote HTTP mode only supports inline 'csv' or 'json' exports (not 'parquet')."
+        )
+
+    normalized, _, _ = normalize_records_keys(records)
+    normalized = normalize_geo_in_records(normalized)
+
+    if fmt_clean == "csv":
+        buf = io.StringIO()
+        fieldnames = list(dict.fromkeys(k for r in normalized for k in r.keys()))
+        if fieldnames:
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(normalized)
+        content = buf.getvalue()
+    else:
+        content = json.dumps(normalized, indent=2, ensure_ascii=False, default=str)
+
+    return {
+        "mode": "inline",
+        "format": fmt_clean,
+        "rows_exported": len(normalized),
+        "content_bytes": len(content.encode("utf-8")),
+        "content": content,
     }

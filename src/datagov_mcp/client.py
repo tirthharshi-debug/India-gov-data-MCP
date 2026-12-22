@@ -3,10 +3,12 @@ Async HTTP client for the ``api.data.gov.in`` REST API.
 
 Features
 --------
-* Auto-pagination past the 100-row-per-request limit.
-* Configurable retries with exponential back-off.
-* Tolerant SSL verification (Indian govt endpoints sometimes have cert issues).
-* Respects the ``DATA_GOV_API_KEY`` environment variable.
+* Bounded concurrent auto-pagination past the 100-row-per-request limit with
+  partial-result preservation on mid-stream page failure.
+* Redacts ``api-key`` query parameters from logs and exception messages.
+* Fails fast on non-retryable 4xx errors and respects ``Retry-After`` on 429.
+* Guards against non-JSON / HTML 200 responses from WAF/proxy layers.
+* Supports per-request ``ContextVar`` keys with ``DATA_GOV_API_KEY`` fallback.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import asyncio
 import contextvars
 import logging
 import os
+import re
 from typing import Any
 
 import httpx
@@ -29,6 +32,10 @@ PAGE_SIZE = 100  # API hard-limit per request
 DEFAULT_TIMEOUT = httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=8.0)
 MAX_RETRIES = 1
 BACKOFF_FACTOR = 1.5
+MAX_RETRY_AFTER = 10.0
+MAX_CONCURRENCY = 4
+_NON_RETRYABLE_STATUS = {400, 401, 403, 404}
+_API_KEY_PARAM_RE = re.compile(r"(?i)(api[-_]?key=)[^&\s\"']+")
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -38,25 +45,36 @@ DEFAULT_HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 
-
 _request_api_key: contextvars.ContextVar[str] = contextvars.ContextVar(
     "data_gov_request_api_key", default=""
 )
+_in_http_request: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "data_gov_in_http_request", default=False
+)
+
+
+class MissingApiKeyError(EnvironmentError):
+    """Raised when neither a per-request key nor ``DATA_GOV_API_KEY`` is set."""
+
+
+def _redact_secrets(text: str) -> str:
+    """Replace any ``api-key=...`` query parameter value with ``REDACTED``."""
+    return _API_KEY_PARAM_RE.sub(r"\1REDACTED", text)
 
 
 def _api_key() -> str:
     key = _request_api_key.get() or os.getenv("DATA_GOV_API_KEY", "")
     if not key:
-        raise EnvironmentError(
+        raise MissingApiKeyError(
             "DATA_GOV_API_KEY is not set. "
-            "Get a free key at https://data.gov.in/ogpl_apis and set it in "
-            "your environment or a .env file."
+            "Get a free key at https://www.data.gov.in/ and set it in "
+            "your environment/.env (stdio) or pass Authorization: Bearer / X-API-Key (HTTPS)."
         )
     return key
 
 
 def _build_client(timeout: httpx.Timeout | float = DEFAULT_TIMEOUT) -> httpx.AsyncClient:
-    """Create a shared ``httpx.AsyncClient`` with HTTP/1.1 browser-compatible
+    """Create an ``httpx.AsyncClient`` with HTTP/1.1 browser-compatible
     headers, bounded timeouts, and optional SSL verification bypass."""
     verify = os.getenv("DATA_GOV_VERIFY_SSL", "1").lower() not in ("0", "false", "no")
     return httpx.AsyncClient(
@@ -68,6 +86,26 @@ def _build_client(timeout: httpx.Timeout | float = DEFAULT_TIMEOUT) -> httpx.Asy
     )
 
 
+def _parse_retry_after(header_value: str | None, fallback: float) -> float:
+    """Parse numeric ``Retry-After`` seconds, capped at ``MAX_RETRY_AFTER``."""
+    if not header_value:
+        return min(fallback, MAX_RETRY_AFTER)
+    try:
+        delay = float(header_value.strip())
+    except ValueError:
+        return min(fallback, MAX_RETRY_AFTER)
+    return min(max(delay, 0.0), MAX_RETRY_AFTER)
+
+
+def _parse_total(data: dict[str, Any], fallback: int) -> int:
+    """Safely extract integer ``total`` or ``count`` from an API payload."""
+    raw = data.get("total", data.get("count", fallback))
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
 async def _request_with_retry(
     client: httpx.AsyncClient,
     path: str,
@@ -75,26 +113,74 @@ async def _request_with_retry(
     *,
     retries: int = MAX_RETRIES,
 ) -> dict[str, Any]:
-    """Issue a GET request with exponential-back-off retries (up to *retries* retries)."""
-    last_exc: Exception | None = None
+    """Issue a GET request with safe retries, redacting secrets in errors/logs."""
+    last_message = "unknown error"
     total_attempts = retries + 1
     for attempt in range(1, total_attempts + 1):
         try:
             resp = await client.get(path, params=params)
             resp.raise_for_status()
-            return resp.json()  # type: ignore[no-any-return]
-        except (httpx.HTTPStatusError, httpx.TransportError, httpx.TimeoutException) as exc:
-            last_exc = exc
+            try:
+                payload = resp.json()
+            except ValueError:
+                content_type = resp.headers.get("content-type", "unknown")
+                raise RuntimeError(
+                    f"Non-JSON response from {path} (HTTP {resp.status_code}, "
+                    f"content-type={content_type!r})"
+                ) from None
+            if not isinstance(payload, dict):
+                raise RuntimeError(
+                    f"Unexpected JSON payload type ({type(payload).__name__}) from {path}"
+                )
+            return payload
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            last_message = _redact_secrets(str(exc))
+            if status in _NON_RETRYABLE_STATUS:
+                logger.error("Non-retryable HTTP %d on %s: %s", status, path, last_message)
+                raise RuntimeError(
+                    f"Request to {path} failed with HTTP {status}: {last_message}"
+                ) from None
             if attempt < total_attempts:
-                wait = BACKOFF_FACTOR ** attempt
+                fallback_wait = BACKOFF_FACTOR ** attempt
+                if status == 429:
+                    wait = _parse_retry_after(
+                        exc.response.headers.get("Retry-After"), fallback_wait
+                    )
+                else:
+                    wait = fallback_wait
                 logger.warning(
-                    "Request %s attempt %d/%d failed (%s), retrying in %.1fs…",
-                    path, attempt, total_attempts, exc, wait,
+                    "Request %s attempt %d/%d failed (HTTP %d: %s), retrying in %.1fs...",
+                    path,
+                    attempt,
+                    total_attempts,
+                    status,
+                    last_message,
+                    wait,
                 )
                 await asyncio.sleep(wait)
             else:
-                logger.error("Request %s failed after %d attempts.", path, total_attempts)
-    raise RuntimeError(f"Request to {path} failed after {total_attempts} attempts") from last_exc
+                logger.error(
+                    "Request %s failed after %d attempts: %s", path, total_attempts, last_message
+                )
+        except (httpx.TransportError, httpx.TimeoutException, RuntimeError) as exc:
+            last_message = _redact_secrets(str(exc))
+            if attempt < total_attempts:
+                wait = BACKOFF_FACTOR ** attempt
+                logger.warning(
+                    "Request %s attempt %d/%d failed (%s), retrying in %.1fs...",
+                    path,
+                    attempt,
+                    total_attempts,
+                    last_message,
+                    wait,
+                )
+                await asyncio.sleep(wait)
+            else:
+                logger.error(
+                    "Request %s failed after %d attempts: %s", path, total_attempts, last_message
+                )
+    raise RuntimeError(f"Request to {path} failed after {total_attempts} attempts: {last_message}") from None
 
 
 # ------------------------------------------------------------------
@@ -133,46 +219,91 @@ async def fetch_all_records(
     *,
     filters: dict[str, str] | None = None,
     max_rows: int = 500,
+    max_concurrency: int = MAX_CONCURRENCY,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Auto-paginate through a resource and return up to *max_rows* records.
+    """Auto-paginate through a resource with bounded concurrency.
+
+    Fetches page 0 first to determine ``total``, then fetches remaining pages
+    concurrently up to *max_concurrency* while preserving partial results if a
+    subsequent page fails.
 
     Returns
     -------
     records : list[dict]
-        The collected rows (each a dict of column→value).
+        The collected rows (each a dict of column->value).
     total : int
         The server-reported total number of matching rows.
     """
-    all_records: list[dict[str, Any]] = []
-    offset = 0
-    total = 0
+    api_key = _api_key()
+    path = f"/resource/{resource_id}"
+    concurrency = max(1, max_concurrency)
+
+    def _build_params(offset: int, limit: int) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "api-key": api_key,
+            "format": "json",
+            "offset": offset,
+            "limit": limit,
+        }
+        if filters:
+            for col, val in filters.items():
+                params[f"filters[{col}]"] = val
+        return params
 
     async with _build_client() as client:
-        while offset < max_rows:
+        first_batch = min(PAGE_SIZE, max_rows)
+        first_data = await _request_with_retry(client, path, _build_params(0, first_batch))
+        first_records = first_data.get("records", [])
+        if not isinstance(first_records, list) or not first_records:
+            return [], _parse_total(first_data, 0)
+
+        total = _parse_total(first_data, len(first_records))
+        target = min(total, max_rows)
+        all_records: list[dict[str, Any]] = list(first_records)
+
+        if len(all_records) >= target or len(first_records) < first_batch:
+            return all_records[:max_rows], total
+
+        offsets = list(range(len(first_records), target, PAGE_SIZE))
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _fetch_page(offset: int) -> tuple[int, list[dict[str, Any]]]:
             batch_size = min(PAGE_SIZE, max_rows - offset)
-            params: dict[str, Any] = {
-                "api-key": _api_key(),
-                "format": "json",
-                "offset": offset,
-                "limit": batch_size,
-            }
-            if filters:
-                for col, val in filters.items():
-                    params[f"filters[{col}]"] = val
+            async with sem:
+                data = await _request_with_retry(client, path, _build_params(offset, batch_size))
+                recs = data.get("records", [])
+                return offset, recs if isinstance(recs, list) else []
 
-            data = await _request_with_retry(
-                client, f"/resource/{resource_id}", params
+        results = await asyncio.gather(*(_fetch_page(off) for off in offsets), return_exceptions=True)
+
+        failed_pages = 0
+        ordered_pages: list[tuple[int, list[dict[str, Any]]]] = []
+        for offset, res in zip(offsets, results):
+            if isinstance(res, BaseException):
+                failed_pages += 1
+                logger.warning(
+                    "Partial pagination failure on %s offset=%d: %s",
+                    path,
+                    offset,
+                    _redact_secrets(str(res)),
+                )
+            else:
+                ordered_pages.append(res)
+
+        ordered_pages.sort(key=lambda item: item[0])
+        for _, recs in ordered_pages:
+            all_records.extend(recs)
+
+        if failed_pages:
+            logger.warning(
+                "Returning %d partial records for %s (%d/%d follow-up pages failed).",
+                len(all_records),
+                path,
+                failed_pages,
+                len(offsets),
             )
-            total = int(data.get("total", data.get("count", 0)))
-            records = data.get("records", [])
-            if not records:
-                break
-            all_records.extend(records)
-            offset += len(records)
-            if offset >= total:
-                break
 
-    return all_records, total
+        return all_records[:max_rows], total
 
 
 async def search_catalog_api(
@@ -181,6 +312,7 @@ async def search_catalog_api(
     offset: int = 0,
     limit: int = 10,
     timeout: float = 5.0,
+    retries: int = 0,
 ) -> dict[str, Any]:
     """Search the data.gov.in catalog listing API for datasets matching
     *query*.
@@ -195,7 +327,7 @@ async def search_catalog_api(
         "limit": min(limit, PAGE_SIZE),
     }
     async with _build_client(timeout=httpx.Timeout(timeout)) as client:
-        return await _request_with_retry(client, "/lists", params, retries=0)
+        return await _request_with_retry(client, "/lists", params, retries=retries)
 
 
 async def fetch_resource_info(resource_id: str) -> dict[str, Any]:

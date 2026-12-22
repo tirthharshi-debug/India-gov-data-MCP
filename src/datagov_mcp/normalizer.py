@@ -22,24 +22,84 @@ _CLEAN_RE = re.compile(r"[^a-z0-9]+")
 def to_snake_case(name: str) -> str:
     """Convert an arbitrary header string to a clean ``snake_case`` key.
 
+    Prefixes numeric-leading identifiers with ``col_`` so they remain valid
+    SQL identifiers (e.g. ``"2023-24"`` -> ``"col_2023_24"``).
+
     Examples
     --------
     >>> to_snake_case("State Name (English)")
     'state_name_english'
     >>> to_snake_case(" Avg. Rainfall (mm) ")
     'avg_rainfall_mm'
+    >>> to_snake_case("2023-24")
+    'col_2023_24'
     """
     s = name.strip()
     # Insert underscore before upper-case runs (for camelCase inputs)
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
     s = s.lower()
-    s = _CLEAN_RE.sub("_", s)
-    return s.strip("_")
+    s = _CLEAN_RE.sub("_", s).strip("_")
+    if s and s[0].isdigit():
+        s = f"col_{s}"
+    return s
 
 
-def normalize_record_keys(record: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of *record* with every key converted to snake_case."""
-    return {to_snake_case(k): v for k, v in record.items()}
+def build_column_mapping(
+    raw_keys: list[str],
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Map raw column names to unique valid ``snake_case`` identifiers.
+
+    Resolves collisions deterministically by appending ``_2``, ``_3``, etc.
+    Returns ``(orig_to_normalized, collisions)``.
+    """
+    used: dict[str, str] = {}
+    orig_to_norm: dict[str, str] = {}
+    collisions: list[dict[str, str]] = []
+
+    for raw in raw_keys:
+        base = to_snake_case(raw) or "col"
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        if candidate != base:
+            collisions.append(
+                {
+                    "original_name": raw,
+                    "base_name": base,
+                    "resolved_name": candidate,
+                    "collides_with": used[base],
+                }
+            )
+        used[candidate] = raw
+        orig_to_norm[raw] = candidate
+
+    return orig_to_norm, collisions
+
+
+def normalize_record_keys(
+    record: dict[str, Any],
+    key_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Return a copy of *record* with every key converted to a unique
+    ``snake_case`` identifier without overwriting colliding headers."""
+    if key_map is None:
+        key_map, _ = build_column_mapping(list(record.keys()))
+    return {key_map.get(k, to_snake_case(k) or "col"): v for k, v in record.items()}
+
+
+def normalize_records_keys(
+    records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, str]]]:
+    """Normalize keys consistently across *records* using the union of all keys.
+
+    Returns ``(normalized_records, orig_to_norm_map, collisions)``.
+    """
+    all_keys = list(dict.fromkeys(k for r in records for k in r.keys()))
+    key_map, collisions = build_column_mapping(all_keys)
+    normalized = [{key_map[k]: v for k, v in r.items()} for r in records]
+    return normalized, key_map, collisions
 
 
 # ---------------------------------------------------------------------------

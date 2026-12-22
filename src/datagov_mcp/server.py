@@ -22,19 +22,30 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
 from fastmcp import FastMCP
 
 from datagov_mcp import catalog, client
-from datagov_mcp.analytics import aggregate, export_records, geographic_join
+from datagov_mcp.analytics import (
+    aggregate,
+    export_records,
+    geographic_join_with_diagnostics,
+    render_records_inline,
+)
+from datagov_mcp.client import MissingApiKeyError, _in_http_request
 from datagov_mcp.normalizer import (
+    build_column_mapping,
     get_canonical_state_map,
     infer_column_type,
     match_filter_values,
     normalize_geo_in_records,
-    normalize_record_keys,
+    normalize_records_keys,
     resolve_unambiguous_filter,
     to_snake_case,
 )
@@ -55,16 +66,83 @@ mcp = FastMCP(
 )
 
 
+REMOTE_EXPORT_MAX_ROWS = 500
+
+
+class _TTLCache:
+    """Bounded thread-safe in-memory TTL cache with LRU eviction."""
+
+    def __init__(self, max_size: int = 128, ttl_seconds: float = 300.0) -> None:
+        self._max_size = max_size
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._store: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+
+    def get(self, key: str) -> Any | None:
+        with self._lock:
+            item = self._store.get(key)
+            if item is None:
+                return None
+            expires_at, value = item
+            if time.monotonic() >= expires_at:
+                del self._store[key]
+                return None
+            self._store.move_to_end(key)
+            return value
+
+    def set(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._store[key] = (time.monotonic() + self._ttl, value)
+            self._store.move_to_end(key)
+            while len(self._store) > self._max_size:
+                self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+_METADATA_CACHE = _TTLCache(max_size=128, ttl_seconds=300.0)
+
+
+def _clear_metadata_cache() -> None:
+    """Clear the in-memory schema/metadata TTL cache (used by tests)."""
+    _METADATA_CACHE.clear()
+
+
+def _is_remote_http_mode() -> bool:
+    """Return True when serving a remote HTTP request or DATA_GOV_REMOTE_HTTP=1."""
+    if _in_http_request.get():
+        return True
+    return os.getenv("DATA_GOV_REMOTE_HTTP", "").strip().lower() in ("1", "true", "yes")
+
+
+def _missing_api_key_response() -> dict[str, str]:
+    """Return an actionable BYOK/keyless message when no API key is configured."""
+    return {
+        "error": "api_key_required",
+        "message": (
+            "A data.gov.in API key (DATA_GOV_API_KEY) is required for live dataset queries. "
+            "Without a key, you can still call `search_catalog` to browse the built-in seed "
+            "catalog. To unlock live queries, register for a free key at https://www.data.gov.in/ "
+            "and send it via `Authorization: Bearer <key>` or `X-API-Key: <key>` (remote HTTPS), "
+            "or set `DATA_GOV_API_KEY` in your environment/.env (local stdio)."
+        ),
+        "keyless_alternative": "search_catalog",
+        "register_url": "https://www.data.gov.in/",
+    }
+
+
 def _extract_column_values(records: list[dict[str, Any]], column: str) -> tuple[str, list[Any]]:
-    """Extract values for *column* (matching exact or snake_case key)."""
+    """Extract values for *column* across all rows (exact or snake_case key)."""
     if not records:
         return column, []
-    sample_keys = list(records[0].keys())
-    if column in sample_keys:
+    all_keys = list(dict.fromkeys(k for r in records for k in r.keys()))
+    if column in all_keys:
         return column, [r.get(column) for r in records]
 
     target_snake = to_snake_case(column)
-    for k in sample_keys:
+    for k in all_keys:
         if to_snake_case(k) == target_snake:
             return k, [r.get(k) for r in records]
     return column, []
@@ -75,8 +153,9 @@ async def _fetch_with_smart_filter_fallback(
     filters: dict[str, str] | None,
     max_rows: int,
 ) -> tuple[list[dict[str, Any]], int, dict[str, dict[str, str]]]:
-    """Fetch records with *filters*; if 0 rows return, sample and resolve
-    unambiguous case-insensitive/substring filter values and retry once."""
+    """Fetch records with *filters*; if 0 rows return, sample to map snake_case
+    filter keys back to original API keys and resolve unambiguous filter values,
+    then retry once."""
     records, total = await client.fetch_all_records(
         resource_id, filters=filters, max_rows=max_rows,
     )
@@ -87,13 +166,20 @@ async def _fetch_with_smart_filter_fallback(
             resource_id, filters=None, max_rows=300,
         )
         if sample_records:
-            new_filters = dict(filters)
+            new_filters: dict[str, str] = {}
             for col, val in filters.items():
-                _, col_vals = _extract_column_values(sample_records, col)
-                resolved = resolve_unambiguous_filter(col_vals, val)
-                if resolved and resolved != val:
-                    resolved_filters[col] = {"original": val, "resolved": resolved}
-                    new_filters[col] = resolved
+                resolved_col, col_vals = _extract_column_values(sample_records, col)
+                resolved_val = resolve_unambiguous_filter(col_vals, val)
+                final_val = resolved_val if resolved_val is not None else val
+                new_filters[resolved_col] = final_val
+
+                if resolved_col != col or final_val != val:
+                    entry: dict[str, str] = {"original": val, "resolved": final_val}
+                    if resolved_col != col:
+                        entry["original_column"] = col
+                        entry["resolved_column"] = resolved_col
+                    resolved_filters[col] = entry
+
             if resolved_filters:
                 records, total = await client.fetch_all_records(
                     resource_id, filters=new_filters, max_rows=max_rows,
@@ -170,16 +256,27 @@ async def inspect_schema(resource_id: str) -> dict[str, Any]:
         ``total_records`` — server-reported total row count.
         ``field_metadata`` — raw ``field`` array from the API if available.
     """
-    data = await client.fetch_resource_info(resource_id)
+    cached_schema = _METADATA_CACHE.get(f"schema:{resource_id}")
+    if cached_schema is not None:
+        return cached_schema
+
+    try:
+        data = await client.fetch_resource_info(resource_id)
+    except MissingApiKeyError:
+        return _missing_api_key_response()
+
     records = data.get("records", [])
     total = int(data.get("total", data.get("count", 0)))
     field_meta = data.get("field", [])
 
     columns: list[dict[str, Any]] = []
+    collisions: list[dict[str, str]] = []
     if records:
-        for key in records[0].keys():
+        all_keys = list(dict.fromkeys(k for r in records for k in r.keys()))
+        key_map, collisions = build_column_mapping(all_keys)
+        for key in all_keys:
             values = [r.get(key) for r in records]
-            snake = to_snake_case(key)
+            snake = key_map[key]
             col_type = infer_column_type(values, snake)
             distinct = sorted({str(v) for v in values if v is not None})[:15]
             columns.append({
@@ -189,13 +286,22 @@ async def inspect_schema(resource_id: str) -> dict[str, Any]:
                 "sample_values": distinct,
             })
 
-    return {
+    response: dict[str, Any] = {
         "resource_id": resource_id,
         "total_records": total,
         "columns": columns,
         "sample_rows": records[:5],
         "field_metadata": field_meta,
     }
+    if collisions:
+        response["column_collisions"] = collisions
+
+    # Cache both full schema response and lightweight title metadata for citations
+    _METADATA_CACHE.set(f"schema:{resource_id}", response)
+    title = data.get("title", data.get("label", ""))
+    if title:
+        _METADATA_CACHE.set(f"title:{resource_id}", str(title))
+    return response
 
 
 # ------------------------------------------------------------------
@@ -208,54 +314,59 @@ async def query_records(
     resource_id: str,
     filters: dict[str, str] | None = None,
     max_rows: int = 500,
+    columns: list[str] | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """Fetch records from a data.gov.in resource with auto-pagination.
 
     Automatically paginates past the 100-row API limit in batches,
     normalizes field names to ``snake_case``, and canonicalizes Indian
-    state/district names.
-
-    Parameters
-    ----------
-    resource_id : str
-        Dataset ``resource_id`` from ``search_catalog``.
-    filters : dict, optional
-        Column-value filters (use **original** API column names as keys,
-        with exact casing from ``inspect_schema``).
-        Example: ``{"State": "Maharashtra", "Year": "2023"}``
-    max_rows : int
-        Maximum rows to return (default 500, max 5000).  The tool will
-        auto-paginate in batches of 100.
-
-    Returns
-    -------
-    dict
-        ``records`` — list of cleaned row dicts with snake_case keys.
-        ``total_available`` — server-reported total matching rows.
-        ``rows_returned`` — how many rows are in this response.
+    state/district names. Supports optional ``columns`` projection and
+    ``offset`` cursor to limit LLM context usage.
     """
     max_rows = min(max(max_rows, 1), 5000)
-    records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
-        resource_id, filters=filters, max_rows=max_rows,
-    )
+    offset = max(offset, 0)
+    fetch_limit = min(offset + max_rows, 5000)
 
-    # Normalize keys
-    records = [normalize_record_keys(r) for r in records]
+    try:
+        records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
+            resource_id, filters=filters, max_rows=fetch_limit,
+        )
+    except MissingApiKeyError:
+        return _missing_api_key_response()
+
+    # Slice using offset cursor
+    if offset:
+        records = records[offset : offset + max_rows]
+    else:
+        records = records[:max_rows]
+
+    # Normalize keys consistently across all rows without overwriting collisions
+    records, _, collisions = normalize_records_keys(records)
 
     # Normalize geography columns
     records = normalize_geo_in_records(records)
 
+    # Optional column projection
+    if columns:
+        wanted = [to_snake_case(c) for c in columns if c and c.strip()]
+        records = [{k: r.get(k) for k in wanted if k in r} for r in records]
+
     response: dict[str, Any] = {
         "resource_id": resource_id,
         "total_available": total,
+        "offset": offset,
         "rows_returned": len(records),
+        "has_more": (offset + len(records)) < total,
         "records": records,
     }
+    if collisions:
+        response["column_collisions"] = collisions
     if resolved_filters:
         response["resolved_filters"] = resolved_filters
         response["note"] = (
-            "Exact filter returned 0 rows; automatically resolved unambiguous "
-            "filter value(s) from dataset sample."
+            "Exact filter returned 0 rows; automatically resolved filter key/value(s) "
+            "from dataset sample."
         )
     return response
 
@@ -268,43 +379,27 @@ async def query_records(
 @mcp.tool()
 async def aggregate_dataset(
     resource_id: str,
-    group_by: str,
-    metric_column: str,
+    group_by: str | list[str],
+    metric_column: str | None = None,
     operation: str = "sum",
     filters: dict[str, str] | None = None,
+    top_n: int | None = None,
+    order: str = "desc",
 ) -> dict[str, Any]:
     """Compute an exact aggregation over a data.gov.in dataset using DuckDB.
 
-    Fetches filtered data, loads it into an in-memory DuckDB table, and
-    runs a deterministic ``SUM``, ``AVG``, ``MIN``, ``MAX``, or ``COUNT``
-    grouped by the specified column.  **Use this instead of asking the LLM
-    to do mental math** — results are guaranteed correct.
-
-    Parameters
-    ----------
-    resource_id : str
-        Dataset ``resource_id``.
-    group_by : str
-        Column to group by (use ``snake_case`` names from ``inspect_schema``).
-    metric_column : str
-        Numeric column to aggregate (use ``snake_case`` name).
-    operation : str
-        One of ``"sum"``, ``"avg"``, ``"min"``, ``"max"``, ``"count"``
-        (default ``"sum"``).
-    filters : dict, optional
-        Column-value filters using **original** API column names.
-
-    Returns
-    -------
-    dict
-        ``results`` — list of ``{group_column: value, result: number}`` dicts
-        sorted descending by the aggregated value.
-        ``operation`` — the aggregation that was performed.
-        ``rows_aggregated`` — how many source rows were used.
+    Supports single or multiple ``group_by`` columns (list or comma-separated),
+    optional ``metric_column`` when ``operation="count"``, ``top_n`` limiting,
+    and ``order`` (``"asc"`` or ``"desc"``). Normalizes Indian State/District
+    variants before grouping.
     """
-    records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
-        resource_id, filters=filters, max_rows=5000,
-    )
+    try:
+        records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
+            resource_id, filters=filters, max_rows=5000,
+        )
+    except MissingApiKeyError:
+        return _missing_api_key_response()
+
     if not records:
         return {
             "resource_id": resource_id,
@@ -314,17 +409,27 @@ async def aggregate_dataset(
             "note": "No records matched the given filters.",
         }
 
-    result_rows = aggregate(records, group_by=group_by, metric_column=metric_column, operation=operation)
+    result_rows = aggregate(
+        records,
+        group_by=group_by,
+        metric_column=metric_column,
+        operation=operation,  # type: ignore[arg-type]
+        top_n=top_n,
+        order=order,  # type: ignore[arg-type]
+    )
 
     response: dict[str, Any] = {
         "resource_id": resource_id,
         "operation": operation,
         "group_by": group_by,
         "metric_column": metric_column,
+        "order": order,
         "rows_aggregated": len(records),
         "total_available": total,
         "results": result_rows,
     }
+    if top_n is not None:
+        response["top_n"] = top_n
     if resolved_filters:
         response["resolved_filters"] = resolved_filters
         response["note"] = (
@@ -376,12 +481,15 @@ async def join_on_geography(
         ``rows_a`` / ``rows_b`` — source row counts.
         ``joined_rows`` — number of rows after the join.
     """
-    records_a, _ = await client.fetch_all_records(
-        resource_id_a, filters=filters_a, max_rows=5000,
-    )
-    records_b, _ = await client.fetch_all_records(
-        resource_id_b, filters=filters_b, max_rows=5000,
-    )
+    try:
+        records_a, _ = await client.fetch_all_records(
+            resource_id_a, filters=filters_a, max_rows=5000,
+        )
+        records_b, _ = await client.fetch_all_records(
+            resource_id_b, filters=filters_b, max_rows=5000,
+        )
+    except MissingApiKeyError:
+        return _missing_api_key_response()
 
     if not records_a or not records_b:
         return {
@@ -395,7 +503,8 @@ async def join_on_geography(
             "note": "One or both datasets returned no records.",
         }
 
-    joined = geographic_join(records_a, records_b, geo_level=geo_level)
+    diag = geographic_join_with_diagnostics(records_a, records_b, geo_level=geo_level)
+    joined = diag["joined_records"]
 
     return {
         "resource_id_a": resource_id_a,
@@ -404,6 +513,12 @@ async def join_on_geography(
         "rows_a": len(records_a),
         "rows_b": len(records_b),
         "joined_rows": len(joined),
+        "truncated": diag["truncated"],
+        "matched_keys": diag["matched_keys"],
+        "unmatched_a": diag["unmatched_a"],
+        "unmatched_b": diag["unmatched_b"],
+        "unmatched_a_count": diag["unmatched_a_count"],
+        "unmatched_b_count": diag["unmatched_b_count"],
         "joined_records": joined,
     }
 
@@ -417,13 +532,20 @@ async def _build_citation(
     resource_id: str,
     filters: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build an official citation dict for a data.gov.in resource."""
-    title = resource_id
-    try:
-        data = await client.fetch_resource(resource_id, limit=1)
-        title = data.get("title", data.get("label", resource_id))
-    except Exception:
-        logger.debug("Could not fetch title for %s", resource_id, exc_info=True)
+    """Build an official citation dict, reusing cached metadata when available."""
+    cached_title = _METADATA_CACHE.get(f"title:{resource_id}")
+    if cached_title:
+        title = str(cached_title)
+    else:
+        title = resource_id
+        try:
+            data = await client.fetch_resource(resource_id, limit=1)
+            fetched_title = data.get("title", data.get("label", ""))
+            if fetched_title:
+                title = str(fetched_title)
+                _METADATA_CACHE.set(f"title:{resource_id}", title)
+        except Exception:
+            logger.debug("Could not fetch title for %s", resource_id, exc_info=True)
 
     retrieved_at = datetime.now(timezone.utc).isoformat()
     url = f"https://data.gov.in/resource/{resource_id}"
@@ -518,7 +640,10 @@ async def find_filter_values(
         ``total_distinct``, and ``sample_rows_scanned``.
     """
     sample_size = min(max(sample_size, 1), 2000)
-    records, _ = await client.fetch_all_records(resource_id, max_rows=sample_size)
+    try:
+        records, _ = await client.fetch_all_records(resource_id, max_rows=sample_size)
+    except MissingApiKeyError:
+        return _missing_api_key_response()
     resolved_col, values = _extract_column_values(records, column)
     match_info = match_filter_values(values, search_term)
 
@@ -569,11 +694,23 @@ async def export_dataset(
         ``output_path``, ``format``, ``rows_exported``, ``file_size_bytes``,
         ``total_available``, and ``citation``.
     """
-    max_rows = min(max(max_rows, 1), 10000)
-    records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
-        resource_id, filters=filters, max_rows=max_rows,
-    )
-    export_info = export_records(records, output_path=output_path, fmt=format)
+    remote_mode = _is_remote_http_mode()
+    if remote_mode:
+        max_rows = min(max(max_rows, 1), REMOTE_EXPORT_MAX_ROWS)
+    else:
+        max_rows = min(max(max_rows, 1), 10000)
+
+    try:
+        records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
+            resource_id, filters=filters, max_rows=max_rows,
+        )
+    except MissingApiKeyError:
+        return _missing_api_key_response()
+
+    if remote_mode:
+        export_info = render_records_inline(records, fmt=format)
+    else:
+        export_info = export_records(records, output_path=output_path, fmt=format)
     citation_info = await _build_citation(resource_id, filters=filters)
 
     result: dict[str, Any] = {

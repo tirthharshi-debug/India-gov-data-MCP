@@ -1,20 +1,27 @@
 """
 Catalog search and local seed index for ``data.gov.in`` datasets.
 
-Maintains a curated seed index of high-value, frequently queried
-government datasets (Mandi prices, AQI, PMGSY roads, etc.) so an AI
-agent can discover resource_ids by keyword without prior knowledge.
-Results are cached in an in-process SQLite database for fast repeats.
+Features
+--------
+* Configurable SQLite DB path via ``DATA_GOV_CATALOG_DB`` env var (falling back
+  to ``~/.datagov_mcp_cache.db``) with optional bundled snapshot import.
+* WAL mode, busy timeout, and thread-safe access via ``asyncio.to_thread``.
+* Incremental FTS5 updates via SQLite triggers (no full-table rebuild per write).
+* Weighted BM25 ranking, prefix matching (``*``), and ``OR`` fallback when
+  strict ``AND`` queries return 0 hits.
+* Optional freshness/schema metadata (``updated_at``, ``field_names``,
+  ``total_records``) preserved in a backwards-compatible way.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
+import os
 import re
 import sqlite3
-from dataclasses import dataclass, field, asdict
+import threading
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +44,70 @@ class CatalogEntry:
     ministry: str = ""
     sector: str = ""
     source: str = ""  # "seed" | "api" | "cache"
+    updated_at: str = ""
+    field_names: str = ""
+    total_records: int | None = None
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def entry_from_api_record(rec: dict[str, Any], *, source: str = "api") -> CatalogEntry | None:
+    """Extract a ``CatalogEntry`` from a shifting data.gov.in catalog API record."""
+    if not isinstance(rec, dict):
+        return None
+    rid = rec.get("resource_id") or rec.get("index_name") or rec.get("id") or ""
+    title = rec.get("title") or rec.get("name") or ""
+    if not rid or not title:
+        return None
+
+    ministry = rec.get("org") or rec.get("ministry") or rec.get("department") or ""
+    if isinstance(ministry, list):
+        ministry = ", ".join(str(m) for m in ministry if m)
+
+    sector = rec.get("sector") or rec.get("catalog_name") or ""
+    if isinstance(sector, list):
+        sector = ", ".join(str(s) for s in sector if s)
+
+    description = rec.get("desc") or rec.get("description") or rec.get("notes") or ""
+    updated_at = (
+        rec.get("updated_date")
+        or rec.get("updated_at")
+        or rec.get("modified")
+        or ""
+    )
+
+    raw_fields = rec.get("field") or rec.get("fields") or rec.get("field_names") or ""
+    if isinstance(raw_fields, list):
+        names = [
+            f.get("name") or f.get("id") or "" if isinstance(f, dict) else str(f)
+            for f in raw_fields
+        ]
+        field_names = ", ".join(n for n in names if n)
+    else:
+        field_names = str(raw_fields)
+
+    raw_total = rec.get("total_records")
+    if raw_total is None:
+        raw_total = rec.get("total")
+    total_records: int | None = None
+    if raw_total is not None and raw_total != "":
+        try:
+            total_records = int(raw_total)
+        except (TypeError, ValueError):
+            total_records = None
+
+    return CatalogEntry(
+        resource_id=str(rid),
+        title=str(title),
+        description=str(description),
+        ministry=str(ministry),
+        sector=str(sector),
+        source=source,
+        updated_at=str(updated_at),
+        field_names=field_names,
+        total_records=total_records,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -147,83 +215,333 @@ SEED_INDEX: list[CatalogEntry] = [
 
 
 # ---------------------------------------------------------------------------
-# SQLite cache
+# SQLite cache configuration & helpers
 # ---------------------------------------------------------------------------
 
-_DB_PATH = Path.home() / ".datagov_mcp_cache.db"
+_DEFAULT_DB_PATH = Path.home() / ".datagov_mcp_cache.db"
+_DB_PATH = _DEFAULT_DB_PATH
+BUNDLED_SNAPSHOT_PATH = Path(__file__).resolve().parent / "data" / "catalog_snapshot.db"
+_DB_LOCK = threading.Lock()
+_SQLITE_TIMEOUT_SECONDS = 5.0
+# BM25 column weights: resource_id, title, description, ministry, sector
+_BM25_WEIGHTS = "0.0, 10.0, 2.0, 1.5, 3.0"
+
+
+def get_db_path() -> Path:
+    """Resolve the active catalog SQLite DB path.
+
+    Priority:
+    1. ``DATA_GOV_CATALOG_DB`` environment variable (if non-empty)
+    2. Explicit override of module ``_DB_PATH`` (if changed from default)
+    3. ``~/.datagov_mcp_cache.db``
+    """
+    env_path = os.getenv("DATA_GOV_CATALOG_DB", "").strip()
+    if env_path:
+        return Path(env_path)
+    return _DB_PATH
+
+
+def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+    path = db_path if db_path is not None else get_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=_SQLITE_TIMEOUT_SECONDS)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(f"PRAGMA busy_timeout={int(_SQLITE_TIMEOUT_SECONDS * 1000)};")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
 
 
 def _init_cache(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS catalog (
-            resource_id TEXT PRIMARY KEY,
-            title       TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            ministry    TEXT DEFAULT '',
-            sector      TEXT DEFAULT '',
-            source      TEXT DEFAULT 'api'
+            resource_id   TEXT PRIMARY KEY,
+            title         TEXT NOT NULL,
+            description   TEXT DEFAULT '',
+            ministry      TEXT DEFAULT '',
+            sector        TEXT DEFAULT '',
+            source        TEXT DEFAULT 'api',
+            updated_at    TEXT DEFAULT '',
+            field_names   TEXT DEFAULT '',
+            total_records INTEGER
         )
         """
     )
+
+    # Migrate legacy DBs missing optional Wave 2 metadata columns
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(catalog)").fetchall()}
+    migrations = {
+        "updated_at": "TEXT DEFAULT ''",
+        "field_names": "TEXT DEFAULT ''",
+        "total_records": "INTEGER",
+    }
+    for col, col_def in migrations.items():
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE catalog ADD COLUMN {col} {col_def}")
+
     conn.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts "
-        "USING fts5(resource_id, title, description, ministry, sector, content=catalog, content_rowid=rowid)"
+        "USING fts5(resource_id, title, description, ministry, sector, "
+        "content=catalog, content_rowid=rowid)"
+    )
+
+    existing_triggers = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='catalog'"
+        ).fetchall()
+    }
+    created_triggers = False
+    if "catalog_ai" not in existing_triggers:
+        conn.execute(
+            """
+            CREATE TRIGGER catalog_ai AFTER INSERT ON catalog BEGIN
+                INSERT INTO catalog_fts(rowid, resource_id, title, description, ministry, sector)
+                VALUES (new.rowid, new.resource_id, new.title, new.description, new.ministry, new.sector);
+            END;
+            """
+        )
+        created_triggers = True
+    if "catalog_ad" not in existing_triggers:
+        conn.execute(
+            """
+            CREATE TRIGGER catalog_ad AFTER DELETE ON catalog BEGIN
+                INSERT INTO catalog_fts(catalog_fts, rowid, resource_id, title, description, ministry, sector)
+                VALUES('delete', old.rowid, old.resource_id, old.title, old.description, old.ministry, old.sector);
+            END;
+            """
+        )
+        created_triggers = True
+    if "catalog_au" not in existing_triggers:
+        conn.execute(
+            """
+            CREATE TRIGGER catalog_au AFTER UPDATE ON catalog BEGIN
+                INSERT INTO catalog_fts(catalog_fts, rowid, resource_id, title, description, ministry, sector)
+                VALUES('delete', old.rowid, old.resource_id, old.title, old.description, old.ministry, old.sector);
+                INSERT INTO catalog_fts(rowid, resource_id, title, description, ministry, sector)
+                VALUES (new.rowid, new.resource_id, new.title, new.description, new.ministry, new.sector);
+            END;
+            """
+        )
+        created_triggers = True
+
+    # One-time rebuild only when attaching triggers to a pre-existing populated DB
+    if created_triggers:
+        row_count = conn.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
+        if row_count > 0:
+            conn.execute("INSERT INTO catalog_fts(catalog_fts) VALUES('rebuild')")
+
+    conn.commit()
+
+
+def _upsert_entries_stats(
+    conn: sqlite3.Connection, entries: list[CatalogEntry]
+) -> tuple[int, int]:
+    """Incrementally upsert *entries* inside a single transaction.
+
+    Returns ``(inserted_count, updated_count)`` using FTS5 triggers instead of
+    full-table FTS rebuilds.
+    """
+    if not entries:
+        return 0, 0
+
+    deduped: dict[str, CatalogEntry] = {}
+    for e in entries:
+        if e.resource_id:
+            deduped[e.resource_id] = e
+    unique_entries = list(deduped.values())
+    if not unique_entries:
+        return 0, 0
+
+    existing_ids: set[str] = set()
+    rids = [e.resource_id for e in unique_entries]
+    for i in range(0, len(rids), 500):
+        chunk = rids[i : i + 500]
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT resource_id FROM catalog WHERE resource_id IN ({placeholders})",  # nosec B608
+            chunk,
+        ).fetchall()
+        existing_ids.update(r[0] for r in rows)
+
+    inserted = sum(1 for e in unique_entries if e.resource_id not in existing_ids)
+    updated = len(unique_entries) - inserted
+
+    conn.executemany(
+        """
+        INSERT INTO catalog (
+            resource_id, title, description, ministry, sector, source,
+            updated_at, field_names, total_records
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(resource_id) DO UPDATE SET
+            title = excluded.title,
+            description = excluded.description,
+            ministry = excluded.ministry,
+            sector = excluded.sector,
+            source = excluded.source,
+            updated_at = CASE
+                WHEN excluded.updated_at != '' THEN excluded.updated_at
+                ELSE catalog.updated_at
+            END,
+            field_names = CASE
+                WHEN excluded.field_names != '' THEN excluded.field_names
+                ELSE catalog.field_names
+            END,
+            total_records = COALESCE(excluded.total_records, catalog.total_records)
+        """,
+        [
+            (
+                e.resource_id,
+                e.title,
+                e.description,
+                e.ministry,
+                e.sector,
+                e.source,
+                e.updated_at,
+                e.field_names,
+                e.total_records,
+            )
+            for e in unique_entries
+        ],
     )
     conn.commit()
+    return inserted, updated
 
 
 def _upsert_entries(conn: sqlite3.Connection, entries: list[CatalogEntry]) -> None:
-    for e in entries:
-        conn.execute(
-            "INSERT OR REPLACE INTO catalog (resource_id, title, description, ministry, sector, source) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (e.resource_id, e.title, e.description, e.ministry, e.sector, e.source),
-        )
-    # Rebuild FTS index
-    conn.execute("INSERT INTO catalog_fts(catalog_fts) VALUES('rebuild')")
-    conn.commit()
+    """Backwards-compatible incremental upsert wrapper."""
+    _upsert_entries_stats(conn, entries)
 
 
-def _sanitize_fts_query(query: str) -> str:
-    """Convert an arbitrary user query into safe quoted FTS5 terms."""
+def _sanitize_fts_query(query: str, *, mode: str = "and", prefix: bool = True) -> str:
+    """Convert an arbitrary user query into safe quoted FTS5 terms.
+
+    Supports ``mode="and"`` / ``mode="or"`` and optional prefix matching (``*``).
+    """
     tokens = re.findall(r"[a-zA-Z0-9]+", query)
     if not tokens:
         return ""
-    return " ".join(f'"{t}"' for t in tokens)
+    terms = [f'"{t}"*' if (prefix and len(t) >= 2) else f'"{t}"' for t in tokens]
+    if mode == "or":
+        return " OR ".join(terms)
+    return " ".join(terms)
 
 
-def _search_cache(conn: sqlite3.Connection, query: str, limit: int) -> list[CatalogEntry]:
-    fts_query = _sanitize_fts_query(query)
-    if not fts_query:
-        return []
-    try:
-        rows = conn.execute(
-            "SELECT resource_id, title, description, ministry, sector, source "
-            "FROM catalog_fts WHERE catalog_fts MATCH ? LIMIT ?",
-            (fts_query, limit),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        like_term = f"%{query.strip()}%"
-        rows = conn.execute(
-            "SELECT resource_id, title, description, ministry, sector, source "
-            "FROM catalog WHERE title LIKE ? OR description LIKE ? OR sector LIKE ? LIMIT ?",
-            (like_term, like_term, like_term, limit),
-        ).fetchall()
+def _rows_to_entries(rows: list[tuple[Any, ...]]) -> list[CatalogEntry]:
     return [
         CatalogEntry(
-            resource_id=r[0], title=r[1], description=r[2],
-            ministry=r[3], sector=r[4], source="cache",
+            resource_id=r[0],
+            title=r[1],
+            description=r[2],
+            ministry=r[3],
+            sector=r[4],
+            source="cache",
+            updated_at=r[5] or "",
+            field_names=r[6] or "",
+            total_records=r[7],
         )
         for r in rows
     ]
 
 
+def _search_cache(conn: sqlite3.Connection, query: str, limit: int) -> list[CatalogEntry]:
+    tokens = re.findall(r"[a-zA-Z0-9]+", query)
+    if not tokens:
+        return []
+
+    fts_sql = (
+        "SELECT c.resource_id, c.title, c.description, c.ministry, c.sector, "
+        "c.updated_at, c.field_names, c.total_records "
+        "FROM catalog_fts "
+        "JOIN catalog c ON c.rowid = catalog_fts.rowid "
+        "WHERE catalog_fts MATCH ? "
+        f"ORDER BY bm25(catalog_fts, {_BM25_WEIGHTS}) ASC "
+        "LIMIT ?"
+    )
+    try:
+        and_query = _sanitize_fts_query(query, mode="and", prefix=True)
+        rows = conn.execute(fts_sql, (and_query, limit)).fetchall()
+        if not rows and len(tokens) > 1:
+            or_query = _sanitize_fts_query(query, mode="or", prefix=True)
+            rows = conn.execute(fts_sql, (or_query, limit)).fetchall()
+    except sqlite3.OperationalError:
+        like_term = f"%{query.strip()}%"
+        rows = conn.execute(
+            "SELECT resource_id, title, description, ministry, sector, "
+            "updated_at, field_names, total_records "
+            "FROM catalog WHERE title LIKE ? OR description LIKE ? OR sector LIKE ? LIMIT ?",
+            (like_term, like_term, like_term, limit),
+        ).fetchall()
+
+    return _rows_to_entries(rows)
+
+
+def _load_bundled_snapshot(conn: sqlite3.Connection, snapshot_path: Path) -> int:
+    """Import entries from a bundled SQLite snapshot if available."""
+    if not snapshot_path.is_file():
+        return 0
+    src_conn = sqlite3.connect(str(snapshot_path), timeout=_SQLITE_TIMEOUT_SECONDS)
+    try:
+        cols = {row[1] for row in src_conn.execute("PRAGMA table_info(catalog)").fetchall()}
+        if not {"resource_id", "title"}.issubset(cols):
+            return 0
+        select_updated = "updated_at" if "updated_at" in cols else "''"
+        select_fields = "field_names" if "field_names" in cols else "''"
+        select_total = "total_records" if "total_records" in cols else "NULL"
+        rows = src_conn.execute(
+            f"SELECT resource_id, title, description, ministry, sector, source, "  # nosec B608
+            f"{select_updated}, {select_fields}, {select_total} FROM catalog"
+        ).fetchall()
+        entries = [
+            CatalogEntry(
+                resource_id=str(r[0]),
+                title=str(r[1]),
+                description=str(r[2] or ""),
+                ministry=str(r[3] or ""),
+                sector=str(r[4] or ""),
+                source=str(r[5] or "snapshot"),
+                updated_at=str(r[6] or ""),
+                field_names=str(r[7] or ""),
+                total_records=r[8],
+            )
+            for r in rows
+        ]
+        if entries:
+            inserted, _ = _upsert_entries_stats(conn, entries)
+            return inserted
+        return 0
+    except sqlite3.Error:
+        logger.debug("Could not load bundled snapshot from %s", snapshot_path, exc_info=True)
+        return 0
+    finally:
+        src_conn.close()
+
+
 def _ensure_seed(conn: sqlite3.Connection) -> None:
-    """Insert the seed index if the cache table is empty."""
+    """Seed from bundled snapshot (if present) and curated SEED_INDEX when empty."""
     count = conn.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
     if count == 0:
-        _upsert_entries(conn, SEED_INDEX)
+        if BUNDLED_SNAPSHOT_PATH.is_file():
+            try:
+                _load_bundled_snapshot(conn, BUNDLED_SNAPSHOT_PATH)
+            except Exception:
+                logger.debug("Bundled snapshot import skipped.", exc_info=True)
+        if conn.execute("SELECT COUNT(*) FROM catalog").fetchone()[0] == 0:
+            _upsert_entries_stats(conn, SEED_INDEX)
+
+
+def _cache_entries(entries: list[CatalogEntry], db_path: Path | None = None) -> None:
+    """Thread-safe write helper for caching API entries."""
+    if not entries:
+        return
+    with _DB_LOCK:
+        conn = _connect(db_path)
+        try:
+            _init_cache(conn)
+            _upsert_entries_stats(conn, entries)
+        finally:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -231,77 +549,67 @@ def _ensure_seed(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 
 
-def search_local(query: str, limit: int = 10) -> list[CatalogEntry]:
-    """Search the local seed/cached catalog by keyword.
+def search_local(
+    query: str,
+    limit: int = 10,
+    *,
+    db_path: Path | None = None,
+) -> list[CatalogEntry]:
+    """Search the local seed/cached catalog by keyword with BM25 ranking."""
+    with _DB_LOCK:
+        conn = _connect(db_path)
+        try:
+            _init_cache(conn)
+            _ensure_seed(conn)
+            return _search_cache(conn, query, limit)
+        finally:
+            conn.close()
 
-    Uses SQLite FTS5 full-text search over titles, descriptions, ministries,
-    and sectors.
-    """
-    conn = sqlite3.connect(str(_DB_PATH))
-    try:
-        _init_cache(conn)
-        _ensure_seed(conn)
-        results = _search_cache(conn, query, limit)
-        return results
-    finally:
-        conn.close()
 
-
-async def search_remote(query: str, limit: int = 10) -> list[CatalogEntry]:
+async def search_remote(
+    query: str,
+    limit: int = 10,
+    *,
+    fallback_local: bool = True,
+) -> list[CatalogEntry]:
     """Search the live data.gov.in catalog API and cache results locally."""
     try:
         data = await search_catalog_api(query, limit=limit)
     except Exception as exc:
-        logger.warning("Remote catalog search failed (%s), falling back to local.", exc)
-        return search_local(query, limit)
+        logger.warning("Remote catalog search failed (%s).", exc)
+        return await asyncio.to_thread(search_local, query, limit) if fallback_local else []
 
     entries: list[CatalogEntry] = []
-    # The API returns records under various keys depending on the endpoint
     records = data.get("records", data.get("results", []))
     if isinstance(records, list):
         for rec in records:
-            rid = (
-                rec.get("resource_id", "")
-                or rec.get("index_name", "")
-                or rec.get("id", "")
-            )
-            if not rid:
-                continue
-            entry = CatalogEntry(
-                resource_id=str(rid),
-                title=rec.get("title", rec.get("name", "")),
-                description=rec.get("desc", rec.get("description", rec.get("notes", ""))),
-                ministry=rec.get("org", rec.get("ministry", rec.get("department", ""))),
-                sector=rec.get("sector", rec.get("catalog_name", "")),
-                source="api",
-            )
-            entries.append(entry)
+            entry = entry_from_api_record(rec, source="api")
+            if entry is not None:
+                entries.append(entry)
 
-    # Cache for future searches
     if entries:
         try:
-            conn = sqlite3.connect(str(_DB_PATH))
-            _init_cache(conn)
-            _upsert_entries(conn, entries)
-            conn.close()
+            await asyncio.to_thread(_cache_entries, entries)
         except Exception:
             logger.debug("Cache write failed; non-critical.", exc_info=True)
 
-    return entries[:limit] if entries else search_local(query, limit)
+    if entries:
+        return entries[:limit]
+    return await asyncio.to_thread(search_local, query, limit) if fallback_local else []
 
 
-async def search(query: str, limit: int = 10) -> list[dict[str, str]]:
-    """Combined search: search local SQLite FTS5 seed/cache index first,
-    then optionally query the remote catalog API with a 5-second timeout,
-    deduplicate by resource_id, and return up to *limit* results as dicts."""
-    local_results = search_local(query, limit=limit)
+async def search(query: str, limit: int = 10) -> list[dict[str, Any]]:
+    """Combined search: query local SQLite FTS5 once (off the event loop),
+    then optionally query the remote API with a 5s timeout without re-scanning
+    the local index on failure."""
+    local_results = await asyncio.to_thread(search_local, query, limit)
     if len(local_results) >= limit:
         return [e.to_dict() for e in local_results[:limit]]
 
     remote_results: list[CatalogEntry] = []
     try:
         remote_results = await asyncio.wait_for(
-            search_remote(query, limit=limit),
+            search_remote(query, limit=limit, fallback_local=False),
             timeout=5.0,
         )
     except Exception as exc:
