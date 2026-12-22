@@ -12,6 +12,7 @@ Features
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 from typing import Any
@@ -38,8 +39,13 @@ DEFAULT_HEADERS = {
 }
 
 
+_request_api_key: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "data_gov_request_api_key", default=""
+)
+
+
 def _api_key() -> str:
-    key = os.getenv("DATA_GOV_API_KEY", "")
+    key = _request_api_key.get() or os.getenv("DATA_GOV_API_KEY", "")
     if not key:
         raise EnvironmentError(
             "DATA_GOV_API_KEY is not set. "
