@@ -31,3 +31,7 @@ Thumbs.db
 # SQLite cache
 *.db
 catalog_cache.db
+*.db-wal
+*.db-shm
+.pytest_cache/
+exports/

@@ -2,15 +2,15 @@
 CLI catalog indexer for ``data.gov.in`` datasets.
 
 Fetches catalog resource listings from ``api.data.gov.in`` (using the shared
-HTTP/1.1 + browser ``User-Agent`` client with ``Retry-After`` handling) and
-incrementally upserts them into the local SQLite FTS5 catalog cache with
-checkpoint/resume support and accurate deduplicated counts.
+HTTP/1.1 + browser ``User-Agent`` client with 45s default ``/lists`` timeout
+and ``Retry-After`` handling) and incrementally upserts them into the local
+SQLite FTS5 catalog cache.
 
 Usage
 -----
     datagov-sync-catalog --pages 10
     datagov-sync-catalog --pages 5 --query agriculture --db-path ./catalog.db
-    datagov-sync-catalog --pages 20 --fresh
+    datagov-sync-catalog --sector-weighted --finalize --db-path ./catalog_snapshot.db
 """
 
 from __future__ import annotations
@@ -18,11 +18,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
+
+from datagov_mcp._paths import reject_links
 from datagov_mcp.catalog import (
     CatalogEntry,
     _connect,
@@ -36,13 +40,24 @@ from datagov_mcp.client import PAGE_SIZE, search_catalog_api
 
 logger = logging.getLogger(__name__)
 
+# Curated high-demand domain queries and default page budgets for balanced snapshots
+SECTOR_WEIGHTED_QUERIES: list[tuple[str, int]] = [
+    ("mandi prices", 3),
+    ("road accidents", 3),
+    ("literacy", 2),
+    ("education budget", 2),
+    ("health hospital", 3),
+    ("air quality AQI", 3),
+    ("rainfall", 2),
+    ("GDP", 2),
+    ("census population", 2),
+    ("railways", 2),
+    ("electricity power", 2),
+]
+
 
 def _extract_entries(payload: dict[str, Any]) -> list[CatalogEntry]:
-    """Extract CatalogEntry objects from a catalog API response payload.
-
-    Handles shifting endpoint schemas (``records`` / ``results`` / ``data``
-    and varied field names) gracefully.
-    """
+    """Extract CatalogEntry objects from a catalog API response payload."""
     raw_items = (
         payload.get("records")
         or payload.get("results")
@@ -104,12 +119,7 @@ async def sync_catalog_with_stats(
     max_consecutive_failures: int = 3,
     page_retries: int = 2,
 ) -> dict[str, int]:
-    """Fetch up to *pages* pages of catalog listings and upsert into SQLite FTS5.
-
-    Supports checkpoint/resume via ``sync_state``, bounded retry with ``429
-    Retry-After`` (delegated to ``client.search_catalog_api``), continuation on
-    isolated transient page errors, and accurate deduplicated counts.
-    """
+    """Fetch up to *pages* pages of catalog listings and upsert into SQLite FTS5."""
     target_path = Path(db_path) if db_path is not None else get_db_path()
     conn = _connect(target_path)
     stats = {
@@ -135,19 +145,23 @@ async def sync_catalog_with_stats(
         stats["start_offset"] = start_offset
         stats["next_offset"] = start_offset
 
+        if not resume:
+            _save_checkpoint(conn, query, 0)
+        offset = start_offset
         for page in range(pages):
-            offset = start_offset + (page * PAGE_SIZE)
             stats["pages_attempted"] += 1
             print(f"[Page {page + 1}/{pages}] Fetching offset={offset} query={query!r}...")
             try:
+                # Uses client.CATALOG_LISTS_TIMEOUT (45s read default)
                 payload = await search_catalog_api(
                     query,
                     offset=offset,
                     limit=PAGE_SIZE,
-                    timeout=12.0,
                     retries=page_retries,
                 )
             except Exception as exc:
+                # Probe later pages, but leave the durable checkpoint at the first gap.
+                offset += PAGE_SIZE
                 stats["pages_failed"] += 1
                 consecutive_failures += 1
                 print(
@@ -163,8 +177,6 @@ async def sync_catalog_with_stats(
             entries = _extract_entries(payload)
             if not entries:
                 print(f"  -> No more entries returned at page {page + 1}; done.")
-                _save_checkpoint(conn, query, offset)
-                stats["next_offset"] = offset
                 break
 
             stats["pages_succeeded"] += 1
@@ -176,9 +188,11 @@ async def sync_catalog_with_stats(
             stats["inserted"] += inserted
             stats["updated"] += updated
 
-            next_offset = offset + len(entries)
-            _save_checkpoint(conn, query, next_offset)
-            stats["next_offset"] = next_offset
+            raw_items = payload.get("records") or payload.get("results") or payload.get("data")
+            offset += len(raw_items)
+            if not stats["pages_failed"]:
+                _save_checkpoint(conn, query, offset)
+                stats["next_offset"] = offset
             print(
                 f"  -> Synced page: {inserted} new, {updated} updated "
                 f"(unique this run: {len(seen_ids)})."
@@ -187,7 +201,7 @@ async def sync_catalog_with_stats(
             raw_total = payload.get("total")
             if raw_total is not None:
                 try:
-                    if next_offset >= int(raw_total):
+                    if offset >= int(raw_total):
                         print(f"  -> Reached reported total ({raw_total}); done.")
                         break
                 except (TypeError, ValueError):
@@ -197,6 +211,73 @@ async def sync_catalog_with_stats(
         conn.close()
 
     return stats
+
+
+async def sync_sector_weighted(
+    *,
+    db_path: Path | str | None = None,
+    queries: list[tuple[str, int]] | None = None,
+    resume: bool = True,
+    max_consecutive_failures: int = 3,
+    page_retries: int = 2,
+) -> dict[str, Any]:
+    """Run curated high-demand domain queries into a single deduplicated DB."""
+    plan = queries if queries is not None else SECTOR_WEIGHTED_QUERIES
+    totals = {
+        "queries_run": 0,
+        "pages_attempted": 0,
+        "pages_succeeded": 0,
+        "pages_failed": 0,
+        "inserted": 0,
+        "updated": 0,
+    }
+    for q, page_count in plan:
+        totals["queries_run"] += 1
+        print(f"\n=== Sector query {totals['queries_run']}/{len(plan)}: {q!r} ({page_count} pages) ===")
+        st = await sync_catalog_with_stats(
+            pages=page_count,
+            query=q,
+            db_path=db_path,
+            resume=resume,
+            max_consecutive_failures=max_consecutive_failures,
+            page_retries=page_retries,
+        )
+        for key in ("pages_attempted", "pages_succeeded", "pages_failed", "inserted", "updated"):
+            totals[key] += st[key]
+    return totals
+
+
+def finalize_snapshot(db_path: Path | str) -> dict[str, Any]:
+    """Strip ``sync_state``, switch out of WAL mode, and ``VACUUM`` for packaging."""
+    path = Path(db_path)
+    reject_links(path.absolute())
+    sidecars = [Path(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")]
+    for sidecar in sidecars:
+        reject_links(sidecar.absolute())
+    conn = sqlite3.connect(str(path), timeout=10.0)
+    try:
+        checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if not checkpoint or checkpoint[0] != 0:
+            raise RuntimeError("SQLite WAL checkpoint failed or is busy; snapshot not finalized.")
+        mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if not mode or mode[0].lower() != "delete":
+            raise RuntimeError("SQLite could not leave WAL mode; snapshot not finalized.")
+        conn.execute("DROP TABLE IF EXISTS sync_state")
+        conn.commit()
+        conn.execute("VACUUM")
+        row_count = conn.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
+    finally:
+        conn.close()
+
+    # Only SQLite can safely remove its own sidecars. Never unlink another writer's WAL.
+    if any(os.path.lexists(sidecar) for sidecar in sidecars):
+        raise RuntimeError("SQLite sidecars remain after closing the snapshot.")
+
+    return {
+        "db_path": str(path),
+        "row_count": int(row_count),
+        "file_size_bytes": path.stat().st_size,
+    }
 
 
 async def sync_catalog(
@@ -251,25 +332,61 @@ def main(argv: list[str] | None = None) -> None:
         default=3,
         help="Maximum consecutive failed pages before aborting (default: 3).",
     )
+    parser.add_argument(
+        "--sector-weighted",
+        action="store_true",
+        help="Sync curated high-demand domain queries into one deduplicated DB.",
+    )
+    parser.add_argument(
+        "--finalize",
+        action="store_true",
+        help="Drop sync_state, switch out of WAL mode, and VACUUM the DB for packaging.",
+    )
     args = parser.parse_args(argv)
 
+    load_dotenv()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(name)s | %(message)s")
     target_db = Path(args.db_path) if args.db_path.strip() else get_db_path()
-    stats = asyncio.run(
-        sync_catalog_with_stats(
-            pages=max(1, args.pages),
-            query=args.query,
-            db_path=target_db,
-            resume=not args.fresh,
-            max_consecutive_failures=max(1, args.max_failures),
+
+    if args.sector_weighted:
+        stats = asyncio.run(
+            sync_sector_weighted(
+                db_path=target_db,
+                resume=not args.fresh,
+                max_consecutive_failures=max(1, args.max_failures),
+            )
         )
-    )
-    print(
-        f"Catalog sync complete: {stats['inserted']} inserted, {stats['updated']} updated, "
-        f"{stats['unique_records_seen']} unique seen "
-        f"(pages ok={stats['pages_succeeded']}, failed={stats['pages_failed']}, "
-        f"next_offset={stats['next_offset']}, DB: {target_db})"
-    )
+        print(
+            f"Sector-weighted sync results: {stats['inserted']} inserted, "
+            f"{stats['updated']} updated across {stats['queries_run']} queries "
+            f"(pages ok={stats['pages_succeeded']}, failed={stats['pages_failed']}, DB: {target_db})"
+        )
+    else:
+        stats = asyncio.run(
+            sync_catalog_with_stats(
+                pages=max(1, args.pages),
+                query=args.query,
+                db_path=target_db,
+                resume=not args.fresh,
+                max_consecutive_failures=max(1, args.max_failures),
+            )
+        )
+        print(
+            f"Catalog sync results: {stats['inserted']} inserted, {stats['updated']} updated, "
+            f"{stats['unique_records_seen']} unique seen "
+            f"(pages ok={stats['pages_succeeded']}, failed={stats['pages_failed']}, "
+            f"next_offset={stats['next_offset']}, DB: {target_db})"
+        )
+
+    if not stats["pages_succeeded"]:
+        raise SystemExit("Catalog sync failed: no pages were successfully indexed.")
+
+    if args.finalize:
+        summary = finalize_snapshot(target_db)
+        print(
+            f"Snapshot finalized: {summary['row_count']} rows, "
+            f"{summary['file_size_bytes']} bytes ({summary['db_path']})"
+        )
 
 
 if __name__ == "__main__":

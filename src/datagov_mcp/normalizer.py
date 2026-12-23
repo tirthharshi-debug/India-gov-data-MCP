@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from datetime import datetime
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -381,6 +382,16 @@ _DATE_RE = re.compile(
 )
 
 
+def iso_timestamp_date(value: str) -> str | None:
+    """Keep the source calendar day, including for timestamps with an offset."""
+    if not re.match(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}", value):
+        return None
+    try:
+        return datetime.fromisoformat(value).date().isoformat()
+    except ValueError:
+        return None
+
+
 def infer_column_type(values: list[Any], col_name: str = "") -> str:
     """Heuristically classify a column as ``numeric``, ``date``, ``state``,
     ``district``, or ``text`` by sampling its values.
@@ -409,7 +420,7 @@ def infer_column_type(values: list[Any], col_name: str = "") -> str:
         return "numeric"
 
     # Date check
-    date_count = sum(1 for v in non_null if _DATE_RE.match(v))
+    date_count = sum(1 for v in non_null if _DATE_RE.match(v) or iso_timestamp_date(v))
     if date_count / len(non_null) >= 0.6:
         return "date"
 
@@ -442,21 +453,16 @@ def normalize_geo_in_records(
     if not records:
         return records
 
-    sample = records[0]
-
-    if state_col is None:
-        for key in sample:
-            vals = [r.get(key) for r in records[:20]]
-            if infer_column_type(vals, key) == "state":
-                state_col = key
-                break
-
-    if district_col is None:
-        for key in sample:
-            vals = [r.get(key) for r in records[:20]]
-            if infer_column_type(vals, key) == "district":
-                district_col = key
-                break
+    sample = records[:100]
+    keys = dict.fromkeys(key for row in sample for key in row)
+    for key in keys:
+        if state_col is not None and district_col is not None:
+            break
+        kind = infer_column_type([row.get(key) for row in sample], key)
+        if state_col is None and kind == "state":
+            state_col = key
+        elif district_col is None and kind == "district":
+            district_col = key
 
     for rec in records:
         if state_col and state_col in rec and rec[state_col]:

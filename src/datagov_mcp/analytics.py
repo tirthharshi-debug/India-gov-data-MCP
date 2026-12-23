@@ -14,13 +14,19 @@ import csv
 import json
 import logging
 import math
+import os
 import re
+from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 import duckdb
 
-from datagov_mcp.normalizer import normalize_geo_in_records, normalize_records_keys
+from datagov_mcp._paths import reject_links
+from datagov_mcp.client import _is_remote_http_mode
+from datagov_mcp.normalizer import (
+    iso_timestamp_date, normalize_geo_in_records, normalize_records_keys, to_snake_case,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,16 +34,19 @@ ALLOWED_OPS = {"sum", "avg", "min", "max", "count"}
 OperationType = Literal["sum", "avg", "min", "max", "count"]
 DUCKDB_MEMORY_LIMIT = "256MB"
 DUCKDB_THREADS = 2
+REMOTE_DUCKDB_MEMORY_LIMIT = "128MB"
+REMOTE_DUCKDB_THREADS = 1
 MAX_JOIN_OUTPUT_ROWS = 5000
 MAX_DIAGNOSTIC_KEYS = 50
 
 
 def _connect_duckdb() -> duckdb.DuckDBPyConnection:
     """Open an in-memory DuckDB connection bounded for 512 MB containers."""
-    con = duckdb.connect(":memory:")
-    con.execute(f"SET memory_limit='{DUCKDB_MEMORY_LIMIT}'")
-    con.execute(f"SET threads={DUCKDB_THREADS}")
-    return con
+    remote = _is_remote_http_mode()
+    return duckdb.connect(":memory:", config={
+        "memory_limit": REMOTE_DUCKDB_MEMORY_LIMIT if remote else DUCKDB_MEMORY_LIMIT,
+        "threads": REMOTE_DUCKDB_THREADS if remote else DUCKDB_THREADS,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -129,12 +138,14 @@ def _load_table(
     con: duckdb.DuckDBPyConnection,
     table_name: str,
     records: list[dict[str, Any]],
+    *,
+    numeric_column: str | None = None,
 ) -> list[str]:
     """Create a DuckDB table from *records* and return its column names."""
     cols: list[str] = list(dict.fromkeys(k for r in records for k in r.keys()))
     col_types: dict[str, str] = {}
     for col in cols:
-        col_types[col] = _infer_duckdb_type([r.get(col) for r in records])
+        col_types[col] = "DOUBLE" if col == numeric_column else _infer_duckdb_type([r.get(col) for r in records])
 
     col_defs = ", ".join(f"{_safe_identifier(c)} {col_types[c]}" for c in cols)
     safe_table = _safe_identifier(table_name)
@@ -243,7 +254,7 @@ def aggregate(
     # Build DuckDB query with container-safe memory/thread limits
     con = _connect_duckdb()
     try:
-        _load_table(con, "data", records)
+        _load_table(con, "data", records, numeric_column=metric_col if op != "count" else None)
 
         group_cols_sql = ", ".join(_safe_identifier(c) for c in group_cols)
         if op == "count":
@@ -288,27 +299,43 @@ def geographic_join_with_diagnostics(
 
     records_a, _, _ = normalize_records_keys(records_a)
     records_b, _, _ = normalize_records_keys(records_b)
-    records_a = normalize_geo_in_records(records_a)
-    records_b = normalize_geo_in_records(records_b)
-
     geo_level = geo_level.lower().strip()
-    join_col_a = _detect_geo_col(records_a, geo_level)
-    join_col_b = _detect_geo_col(records_b, geo_level)
+    if geo_level not in {"state", "district"}:
+        raise ValueError("geo_level must be state or district")
+    levels = ["state", "district"] if geo_level == "district" else ["state"]
 
-    if not join_col_a or not join_col_b:
-        cols_a_all = sorted({k for r in records_a for k in r.keys()})
-        cols_b_all = sorted({k for r in records_b for k in r.keys()})
-        raise ValueError(
-            f"Could not detect a '{geo_level}' column in one or both datasets. "
-            f"Dataset A columns: {cols_a_all}; "
-            f"Dataset B columns: {cols_b_all}"
-        )
+    def prepare(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+        columns = []
+        for level in levels:
+            column = _detect_geo_col(rows, level)
+            if not column:
+                raise ValueError(f"Could not detect a '{level}' column in one or both datasets.")
+            columns.append(column)
+        normalize_geo_in_records(rows, state_col=columns[0],
+                                 district_col=columns[1] if len(columns) == 2 else None)
+        valid = [row for row in rows if all(row.get(c) and str(row[c]).strip() for c in columns)]
+        return valid, columns
 
-    keys_a = {str(r[join_col_a]) for r in records_a if r.get(join_col_a) not in (None, "")}
-    keys_b = {str(r[join_col_b]) for r in records_b if r.get(join_col_b) not in (None, "")}
+    def keys(rows: list[dict[str, Any]], columns: list[str]) -> set[str | tuple[str, str]]:
+        if len(columns) == 1:
+            return {str(row[columns[0]]) for row in rows}
+        return {(str(row[columns[0]]), str(row[columns[1]])) for row in rows}
+
+    records_a, columns_a = prepare(records_a)
+    records_b, columns_b = prepare(records_b)
+    keys_a = keys(records_a, columns_a)
+    keys_b = keys(records_b, columns_b)
     matched_all = sorted(keys_a & keys_b)
     unmatched_a_all = sorted(keys_a - keys_b)
     unmatched_b_all = sorted(keys_b - keys_a)
+
+    if not matched_all:
+        return {
+            "joined_records": [], "truncated": False, "max_output_rows": max_output_rows,
+            "matched_keys": [], "unmatched_a": unmatched_a_all[:MAX_DIAGNOSTIC_KEYS],
+            "unmatched_b": unmatched_b_all[:MAX_DIAGNOSTIC_KEYS],
+            "unmatched_a_count": len(unmatched_a_all), "unmatched_b_count": len(unmatched_b_all),
+        }
 
     cap = max(1, int(max_output_rows))
     con = _connect_duckdb()
@@ -326,12 +353,14 @@ def geographic_join_with_diagnostics(
         ]
         select_sql = ", ".join(select_parts)
 
-        join_a = _safe_identifier(join_col_a)
-        join_b = _safe_identifier(join_col_b)
+        condition = " AND ".join(
+            f"a.{_safe_identifier(left)} = b.{_safe_identifier(right)}"
+            for left, right in zip(columns_a, columns_b, strict=True)
+        )
 
         sql = (
             f"SELECT {select_sql} FROM a "  # nosec B608
-            f"INNER JOIN b ON a.{join_a} = b.{join_b} "
+            f"INNER JOIN b ON {condition} "
             f"LIMIT ?"
         )
         logger.debug("DuckDB join SQL: %s", sql)
@@ -411,7 +440,12 @@ def _validate_export_path(output_path: str, fmt_clean: str) -> Path:
     if not output_path or not output_path.strip():
         raise ValueError("output_path must be a non-empty file path.")
 
+    root_dir = os.getenv("DATA_GOV_EXPORT_DIR") or str(Path.cwd())
+    if any(p.replace("\\", "/").startswith("//") for p in (output_path, root_dir)):
+        raise ValueError("UNC paths are not allowed for exports.")
     raw_path = Path(output_path)
+    if raw_path.anchor and not raw_path.is_absolute():
+        raise ValueError("Drive-relative or rooted paths without a drive are not allowed.")
     if ".." in raw_path.parts:
         raise ValueError(
             f"Directory traversal ('..') is not allowed in output_path: {output_path!r}"
@@ -424,7 +458,10 @@ def _validate_export_path(output_path: str, fmt_clean: str) -> Path:
             f"{fmt_clean!r} (expected {expected_ext!r})."
         )
 
-    resolved = raw_path.resolve()
+    root = Path(root_dir).absolute()
+    destination = root / raw_path
+    reject_links(destination)
+    resolved = destination.resolve()
     resolved_lower = str(resolved).lower()
     for prefix in _SENSITIVE_PATH_PREFIXES:
         if resolved_lower == prefix or resolved_lower.startswith(prefix + "\\") or resolved_lower.startswith(prefix + "/"):
@@ -432,10 +469,28 @@ def _validate_export_path(output_path: str, fmt_clean: str) -> Path:
                 f"Refusing to write to sensitive system path: {resolved}"
             )
 
-    if resolved.name.lower() in {".env", ".gitignore"} or ".git" in resolved.parts:
+    allowed_root = root.resolve()
+    if not resolved.is_relative_to(allowed_root) or resolved == allowed_root:
+        raise ValueError("Destination is outside the allowed export directory.")
+    if resolved.name.lower() in {".env", ".gitignore"} or any(p.lower() == ".git" for p in resolved.parts):
         raise ValueError(f"Refusing to overwrite protected file/directory: {resolved}")
 
     return resolved
+
+
+def _write_csv(stream: TextIO, records: list[dict[str, Any]]) -> None:
+    """Prefix spreadsheet formula-like text with an apostrophe. Keep numbers numeric."""
+    fields = list(dict.fromkeys(k for row in records for k in row))
+    if not fields:
+        return
+    writer = csv.DictWriter(stream, fieldnames=fields)
+    writer.writeheader()
+    prefixes = ("=", "+", "-", "@", "\t", "\r")
+    for row in records:
+        writer.writerow({
+            k: "'" + v if isinstance(v, str) and v.startswith(prefixes) else v
+            for k, v in row.items()
+        })
 
 
 def export_records(
@@ -445,7 +500,9 @@ def export_records(
 ) -> dict[str, Any]:
     """Export *records* (normalized to snake_case) to CSV, JSON, or Parquet.
 
-    Creates parent directories if they do not exist.
+    Paths are confined to DATA_GOV_EXPORT_DIR (default: current directory).
+    CSV text starting with =, +, -, @, tab, or CR gets a leading apostrophe
+    to prevent spreadsheet formula interpretation. JSON and Parquet retain raw text.
     """
     fmt_clean = fmt.lower().strip()
     if fmt_clean not in ALLOWED_EXPORT_FORMATS:
@@ -459,14 +516,11 @@ def export_records(
     normalized = normalize_geo_in_records(normalized)
 
     path.parent.mkdir(parents=True, exist_ok=True)
+    reject_links(path)
 
     if fmt_clean == "csv":
-        fieldnames = list(dict.fromkeys(k for r in normalized for k in r.keys()))
         with path.open("w", encoding="utf-8", newline="") as f:
-            if fieldnames:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
-                writer.writerows(normalized)
+            _write_csv(f, normalized)
     elif fmt_clean == "json":
         with path.open("w", encoding="utf-8") as f:
             json.dump(normalized, f, indent=2, ensure_ascii=False, default=str)
@@ -489,6 +543,16 @@ def export_records(
     }
 
 
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def render_records_inline(
     records: list[dict[str, Any]],
     fmt: str = "csv",
@@ -507,14 +571,10 @@ def render_records_inline(
 
     if fmt_clean == "csv":
         buf = io.StringIO()
-        fieldnames = list(dict.fromkeys(k for r in normalized for k in r.keys()))
-        if fieldnames:
-            writer = csv.DictWriter(buf, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(normalized)
+        _write_csv(buf, normalized)
         content = buf.getvalue()
     else:
-        content = json.dumps(normalized, indent=2, ensure_ascii=False, default=str)
+        content = json.dumps(_json_safe(normalized), indent=2, ensure_ascii=False, default=str, allow_nan=False)
 
     return {
         "mode": "inline",
@@ -522,4 +582,215 @@ def render_records_inline(
         "rows_exported": len(normalized),
         "content_bytes": len(content.encode("utf-8")),
         "content": content,
+    }
+
+
+_FY_RE = re.compile(r"^(\d{4})\s*[-/]\s*(\d{2}|\d{4})$")
+_YEAR_RE = re.compile(r"^(\d{4})$")
+_YEAR_MONTH_RE = re.compile(r"^(\d{4})[-/](\d{1,2})$")
+_ISO_DATE_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$")
+_DMY_DATE_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$")
+
+
+def _normalize_period(raw: Any) -> tuple[str, str, int | None]:
+    """Normalize a period label into ``(key, kind, sort_int)``."""
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        return "", "empty", None
+
+    m = _YEAR_RE.match(text)
+    if m:
+        yr = int(m.group(1))
+        if 1800 <= yr <= 2100:
+            return f"{yr}", "year", yr
+
+    m = _YEAR_MONTH_RE.match(text)
+    if m:
+        yr, mo = int(m.group(1)), int(m.group(2))
+        if 1800 <= yr <= 2100 and 1 <= mo <= 12:
+            return f"{yr:04d}-{mo:02d}", "month", yr * 12 + mo
+
+    # A valid YYYY-MM takes precedence. Four-digit FY ends remove ambiguity.
+    m = _FY_RE.match(text)
+    if m:
+        start, end = int(m.group(1)), m.group(2)
+        if 1800 <= start <= 2100 and end in (str(start + 1), f"{(start + 1) % 100:02d}"):
+            return f"{start}-{end[-2:]}", "fy", start
+
+    day = iso_timestamp_date(text)
+    if day:
+        return day, "date", None
+
+    iso = _ISO_DATE_RE.match(text)
+    m = iso or _DMY_DATE_RE.match(text)
+    if m:
+        yr, mo, dy = map(int, m.groups() if iso else m.groups()[::-1])
+        if 1800 <= yr <= 2100:
+            try:
+                return date(yr, mo, dy).isoformat(), "date", None
+            except ValueError:
+                pass  # Preserve invalid input as text, never as a calendar date.
+
+    return text, "text", None
+
+
+def _detect_missing_periods(
+    period_kind: str,
+    sort_values: list[int],
+    *,
+    max_span: int = 200,
+) -> list[str]:
+    """Return missing period labels for regular annual, FY, or monthly series."""
+    if not sort_values or period_kind not in {"year", "fy", "month"}:
+        return []
+    uniq = sorted(set(sort_values))
+    if len(uniq) < 2:
+        return []
+    span = uniq[-1] - uniq[0]
+    if span <= 0 or span > max_span:
+        return []
+
+    present = set(uniq)
+    missing: list[str] = []
+    for idx in range(uniq[0] + 1, uniq[-1]):
+        if idx in present:
+            continue
+        if period_kind == "year":
+            missing.append(str(idx))
+        elif period_kind == "fy":
+            missing.append(f"{idx}-{(idx + 1) % 100:02d}")
+        elif period_kind == "month":
+            yr = (idx - 1) // 12
+            mo = ((idx - 1) % 12) + 1
+            missing.append(f"{yr:04d}-{mo:02d}")
+    return missing
+
+
+def compute_time_series_summary(
+    records: list[dict[str, Any]],
+    period_column: str,
+    metric_column: str,
+    agg: OperationType = "sum",
+) -> dict[str, Any]:
+    """Compute a DuckDB time-series summary with period-over-period delta,
+    percent change (zero-division safe via ``NULLIF``), min/max/avg, and
+    missing periods for regular annual/FY/monthly sequences."""
+    op = agg.lower().strip()
+    if op not in ALLOWED_OPS:
+        raise ValueError(f"Unsupported aggregation '{agg}'. Use one of: {sorted(ALLOWED_OPS)}")
+
+    if not records:
+        return {
+            "period_column": period_column,
+            "metric_column": metric_column,
+            "aggregation": op,
+            "period_kind": "empty",
+            "rows_processed": 0,
+            "periods_count": 0,
+            "summary": {"min": None, "max": None, "avg": None, "first_period": None, "last_period": None},
+            "missing_periods": [],
+            "series": [],
+        }
+
+    normalized, _, _ = normalize_records_keys(records)
+    available = {k for r in normalized for k in r.keys()}
+
+    p_col = period_column.strip()
+    if p_col not in available:
+        p_snake = to_snake_case(p_col)
+        if p_snake in available:
+            p_col = p_snake
+        else:
+            raise ValueError(f"period_column '{period_column}' not found. Available: {sorted(available)}")
+
+    m_col = metric_column.strip()
+    if m_col not in available and op != "count":
+        m_snake = to_snake_case(m_col)
+        if m_snake in available:
+            m_col = m_snake
+        else:
+            raise ValueError(f"metric_column '{metric_column}' not found. Available: {sorted(available)}")
+
+    coerced = _coerce_numeric(normalized, m_col) if op != "count" else [dict(r) for r in normalized]
+
+    ts_rows: list[dict[str, Any]] = []
+    kinds: set[str] = set()
+    sort_ints: list[int] = []
+    for rec in coerced:
+        key, kind, sort_int = _normalize_period(rec.get(p_col))
+        if not key:
+            continue
+        kinds.add(kind)
+        if sort_int is not None:
+            sort_ints.append(sort_int)
+        ts_rows.append(
+            {
+                "period_key": key,
+                "period_sort": sort_int,
+                "metric_val": rec.get(m_col) if op != "count" else 1.0,
+            }
+        )
+
+    detected_kind = next(iter(kinds)) if len(kinds) == 1 else "mixed"
+    missing_periods = _detect_missing_periods(detected_kind, sort_ints)
+
+    if not ts_rows:
+        return {
+            "period_column": p_col,
+            "metric_column": m_col,
+            "aggregation": op,
+            "period_kind": "empty",
+            "rows_processed": len(records),
+            "periods_count": 0,
+            "summary": {"min": None, "max": None, "avg": None, "first_period": None, "last_period": None},
+            "missing_periods": [],
+            "series": [],
+        }
+
+    agg_expr = "COUNT(*)" if op == "count" else f"{op.upper()}(metric_val)"
+    con = _connect_duckdb()
+    try:
+        _load_table(con, "ts_data", ts_rows, numeric_column="metric_val")
+        series_sql = (
+            f"WITH per_period AS ("  # nosec B608
+            f"  SELECT period_key, MIN(period_sort) AS period_sort, {agg_expr} AS value "
+            f"  FROM ts_data GROUP BY period_key"
+            f"), ordered AS ("
+            f"  SELECT period_key, period_sort, value, "
+            f"    LAG(value) OVER (ORDER BY period_sort ASC NULLS LAST, period_key ASC) AS prev_value "
+            f"  FROM per_period"
+            f") "
+            f"SELECT period_key AS period, value, prev_value, "
+            f"  value - prev_value AS delta, "
+            f"  ROUND(((value - prev_value) / NULLIF(prev_value, 0)) * 100.0, 2) AS pct_change "
+            f"FROM ordered "
+            f"ORDER BY period_sort ASC NULLS LAST, period_key ASC"
+        )
+        series = _fetch_dicts(con.execute(series_sql))
+
+        stats_sql = (
+            f"WITH per_period AS ("  # nosec B608
+            f"  SELECT period_key, {agg_expr} AS value FROM ts_data GROUP BY period_key"
+            f") SELECT MIN(value) AS min_val, MAX(value) AS max_val, AVG(value) AS avg_val FROM per_period"
+        )
+        stats_row = _fetch_dicts(con.execute(stats_sql))[0]
+    finally:
+        con.close()
+
+    return {
+        "period_column": p_col,
+        "metric_column": m_col,
+        "aggregation": op,
+        "period_kind": detected_kind,
+        "rows_processed": len(records),
+        "periods_count": len(series),
+        "summary": {
+            "min": stats_row["min_val"],
+            "max": stats_row["max_val"],
+            "avg": stats_row["avg_val"],
+            "first_period": series[0]["period"] if series else None,
+            "last_period": series[-1]["period"] if series else None,
+        },
+        "missing_periods": missing_periods,
+        "series": series,
     }

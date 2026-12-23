@@ -223,8 +223,6 @@ _DB_PATH = _DEFAULT_DB_PATH
 BUNDLED_SNAPSHOT_PATH = Path(__file__).resolve().parent / "data" / "catalog_snapshot.db"
 _DB_LOCK = threading.Lock()
 _SQLITE_TIMEOUT_SECONDS = 5.0
-# BM25 column weights: resource_id, title, description, ministry, sector
-_BM25_WEIGHTS = "0.0, 10.0, 2.0, 1.5, 3.0"
 
 
 def get_db_path() -> Path:
@@ -414,6 +412,45 @@ def _upsert_entries(conn: sqlite3.Connection, entries: list[CatalogEntry]) -> No
     _upsert_entries_stats(conn, entries)
 
 
+DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "budget": ("expenditure", "allocation", "grant", "outlay"),
+    "spending": ("expenditure", "budget", "allocation", "outlay"),
+    "expenditure": ("budget", "spending", "allocation", "outlay"),
+    "mandi": ("agriculture", "apmc", "commodity", "wholesale"),
+    "farm": ("agriculture", "crop", "farmer", "mandi"),
+    "crop": ("agriculture", "production", "yield", "harvest"),
+    "pollution": ("aqi", "air", "pm25", "pm10", "cpcb"),
+    "air": ("aqi", "pollution", "pm25", "pm10", "cpcb"),
+    "aqi": ("air", "pollution", "pm25", "pm10", "cpcb"),
+    "accident": ("road", "fatality", "collision", "crash"),
+    "crash": ("accident", "road", "fatality", "collision"),
+    "education": ("school", "literacy", "enrollment", "student"),
+    "school": ("education", "literacy", "student", "teacher"),
+    "health": ("hospital", "phc", "chc", "medical", "healthcare"),
+    "hospital": ("health", "medical", "clinic", "bed"),
+    "power": ("electricity", "energy", "generation", "grid"),
+    "electricity": ("power", "energy", "generation", "consumption"),
+    "rain": ("rainfall", "monsoon", "precipitation", "weather"),
+    "rainfall": ("rain", "monsoon", "precipitation", "weather"),
+    "gdp": ("economy", "gsdp", "income", "economic"),
+    "population": ("census", "demographic", "sex", "density"),
+    "railway": ("railways", "train", "station", "rail"),
+}
+
+
+def _expand_synonyms(tokens: list[str]) -> list[str]:
+    """Return deduplicated domain synonym tokens not already in *tokens*."""
+    base = {t.lower() for t in tokens}
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        for syn in DOMAIN_SYNONYMS.get(tok.lower(), ()):
+            if syn not in base and syn not in seen:
+                seen.add(syn)
+                expanded.append(syn)
+    return expanded
+
+
 def _sanitize_fts_query(query: str, *, mode: str = "and", prefix: bool = True) -> str:
     """Convert an arbitrary user query into safe quoted FTS5 terms.
 
@@ -445,43 +482,141 @@ def _rows_to_entries(rows: list[tuple[Any, ...]]) -> list[CatalogEntry]:
     ]
 
 
-def _search_cache(conn: sqlite3.Connection, query: str, limit: int) -> list[CatalogEntry]:
+def _literal_like(value: str) -> str:
+    """Bind a literal substring for SQLite LIKE with a backslash escape."""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _search_cache(
+    conn: sqlite3.Connection,
+    query: str,
+    limit: int,
+    *,
+    sector: str | None = None,
+    ministry: str | None = None,
+) -> list[CatalogEntry]:
     tokens = re.findall(r"[a-zA-Z0-9]+", query)
     if not tokens:
         return []
 
+    params = {
+        "sector": _literal_like(sector.strip().lower()) if sector and sector.strip() else None,
+        "ministry": _literal_like(ministry.strip().lower()) if ministry and ministry.strip() else None,
+        "limit": limit,
+    }
+    # BM25 weights: resource_id, title, description, ministry, sector.
     fts_sql = (
         "SELECT c.resource_id, c.title, c.description, c.ministry, c.sector, "
         "c.updated_at, c.field_names, c.total_records "
         "FROM catalog_fts "
         "JOIN catalog c ON c.rowid = catalog_fts.rowid "
-        "WHERE catalog_fts MATCH ? "
-        f"ORDER BY bm25(catalog_fts, {_BM25_WEIGHTS}) ASC "
-        "LIMIT ?"
+        "WHERE catalog_fts MATCH :query "
+        "AND (:sector IS NULL OR LOWER(c.sector) LIKE :sector ESCAPE '\\') "
+        "AND (:ministry IS NULL OR LOWER(c.ministry) LIKE :ministry ESCAPE '\\') "
+        "ORDER BY bm25(catalog_fts, 0.0, 10.0, 2.0, 1.5, 3.0) ASC "
+        "LIMIT :limit"
     )
+    matched: list[CatalogEntry] = []
+    seen_ids: set[str] = set()
+
     try:
+        # Pass 1: exact/prefix AND, then OR fallback on original tokens
         and_query = _sanitize_fts_query(query, mode="and", prefix=True)
-        rows = conn.execute(fts_sql, (and_query, limit)).fetchall()
+        rows = conn.execute(fts_sql, {**params, "query": and_query}).fetchall()
         if not rows and len(tokens) > 1:
             or_query = _sanitize_fts_query(query, mode="or", prefix=True)
-            rows = conn.execute(fts_sql, (or_query, limit)).fetchall()
-    except sqlite3.OperationalError:
-        like_term = f"%{query.strip()}%"
-        rows = conn.execute(
-            "SELECT resource_id, title, description, ministry, sector, "
-            "updated_at, field_names, total_records "
-            "FROM catalog WHERE title LIKE ? OR description LIKE ? OR sector LIKE ? LIMIT ?",
-            (like_term, like_term, like_term, limit),
-        ).fetchall()
+            rows = conn.execute(fts_sql, {**params, "query": or_query}).fetchall()
 
-    return _rows_to_entries(rows)
+        for entry in _rows_to_entries(rows):
+            if entry.resource_id not in seen_ids:
+                seen_ids.add(entry.resource_id)
+                matched.append(entry)
+
+        # Pass 2: synonym expansion only when Pass 1 returned fewer than limit
+        if len(matched) < limit:
+            synonyms = _expand_synonyms(tokens)
+            if synonyms:
+                syn_query = " OR ".join(f'"{s}"*' for s in synonyms)
+                syn_rows = conn.execute(fts_sql, {**params, "query": syn_query}).fetchall()
+                for entry in _rows_to_entries(syn_rows):
+                    if entry.resource_id not in seen_ids:
+                        seen_ids.add(entry.resource_id)
+                        matched.append(entry)
+                        if len(matched) >= limit:
+                            break
+    except sqlite3.OperationalError:
+        like_term = _literal_like(query.strip())
+        rows = conn.execute(
+            "SELECT c.resource_id, c.title, c.description, c.ministry, c.sector, "
+            "c.updated_at, c.field_names, c.total_records "
+            "FROM catalog c WHERE (c.title LIKE :query ESCAPE '\\' "
+            "OR c.description LIKE :query ESCAPE '\\' OR c.sector LIKE :query ESCAPE '\\') "
+            "AND (:sector IS NULL OR LOWER(c.sector) LIKE :sector ESCAPE '\\') "
+            "AND (:ministry IS NULL OR LOWER(c.ministry) LIKE :ministry ESCAPE '\\') "
+            "LIMIT :limit",
+            {**params, "query": like_term},
+        ).fetchall()
+        matched = _rows_to_entries(rows)
+
+    return matched[:limit]
+
+
+def get_sector_counts(db_path: Path | None = None) -> dict[str, Any]:
+    """Return normalized, tokenized sector counts from the catalog SQLite DB."""
+    with _DB_LOCK:
+        conn = _connect(db_path)
+        try:
+            _init_cache(conn)
+            _ensure_seed(conn)
+            rows = conn.execute("SELECT sector FROM catalog").fetchall()
+        finally:
+            conn.close()
+
+    total_datasets = len(rows)
+    unlabeled_count = 0
+    all_tag_count = 0
+    counts: dict[str, int] = {}
+    display_names: dict[str, str] = {}
+
+    for (raw_sector,) in rows:
+        raw = str(raw_sector or "").strip()
+        if not raw:
+            unlabeled_count += 1
+            continue
+        tokens = [t.strip() for t in raw.split(",") if t.strip()]
+        seen_in_row: set[str] = set()
+        for tok in tokens:
+            key = tok.lower()
+            if key == "all":
+                all_tag_count += 1
+                continue
+            if key in seen_in_row:
+                continue
+            seen_in_row.add(key)
+            counts[key] = counts.get(key, 0) + 1
+            display_names.setdefault(key, tok if any(ch.isupper() for ch in tok) else tok.title())
+
+    sectors = sorted(
+        ({"sector": display_names[k], "count": v} for k, v in counts.items()),
+        key=lambda item: (-item["count"], item["sector"].lower()),
+    )
+    return {
+        "total_datasets": total_datasets,
+        "distinct_sectors": len(sectors),
+        "unlabeled_count": unlabeled_count,
+        "all_tag_count": all_tag_count,
+        "sectors": sectors,
+    }
 
 
 def _load_bundled_snapshot(conn: sqlite3.Connection, snapshot_path: Path) -> int:
     """Import entries from a bundled SQLite snapshot if available."""
     if not snapshot_path.is_file():
         return 0
-    src_conn = sqlite3.connect(str(snapshot_path), timeout=_SQLITE_TIMEOUT_SECONDS)
+    src_conn = sqlite3.connect(
+        f"{snapshot_path.resolve().as_uri()}?mode=ro", uri=True, timeout=_SQLITE_TIMEOUT_SECONDS
+    )
     try:
         cols = {row[1] for row in src_conn.execute("PRAGMA table_info(catalog)").fetchall()}
         if not {"resource_id", "title"}.issubset(cols):
@@ -553,6 +688,8 @@ def search_local(
     query: str,
     limit: int = 10,
     *,
+    sector: str | None = None,
+    ministry: str | None = None,
     db_path: Path | None = None,
 ) -> list[CatalogEntry]:
     """Search the local seed/cached catalog by keyword with BM25 ranking."""
@@ -561,7 +698,7 @@ def search_local(
         try:
             _init_cache(conn)
             _ensure_seed(conn)
-            return _search_cache(conn, query, limit)
+            return _search_cache(conn, query, limit, sector=sector, ministry=ministry)
         finally:
             conn.close()
 
@@ -598,11 +735,19 @@ async def search_remote(
     return await asyncio.to_thread(search_local, query, limit) if fallback_local else []
 
 
-async def search(query: str, limit: int = 10) -> list[dict[str, Any]]:
+async def search(
+    query: str,
+    limit: int = 10,
+    *,
+    sector: str | None = None,
+    ministry: str | None = None,
+) -> list[dict[str, Any]]:
     """Combined search: query local SQLite FTS5 once (off the event loop),
     then optionally query the remote API with a 5s timeout without re-scanning
     the local index on failure."""
-    local_results = await asyncio.to_thread(search_local, query, limit)
+    local_results = await asyncio.to_thread(
+        search_local, query, limit, sector=sector, ministry=ministry
+    )
     if len(local_results) >= limit:
         return [e.to_dict() for e in local_results[:limit]]
 
@@ -614,6 +759,16 @@ async def search(query: str, limit: int = 10) -> list[dict[str, Any]]:
         )
     except Exception as exc:
         logger.warning("Remote catalog search skipped/timed out (%s).", exc)
+
+    sector_l = sector.strip().lower() if sector and sector.strip() else ""
+    ministry_l = ministry.strip().lower() if ministry and ministry.strip() else ""
+    if sector_l or ministry_l:
+        remote_results = [
+            e
+            for e in remote_results
+            if (not sector_l or sector_l in e.sector.lower())
+            and (not ministry_l or ministry_l in e.ministry.lower())
+        ]
 
     seen: set[str] = set()
     merged: list[CatalogEntry] = []

@@ -4,7 +4,12 @@ __pycache__
 *.py[cod]
 *.db
 .env
-.pytest_cache
 dist
 build
 *.egg-info
+*.db-wal
+*.db-shm
+.pytest_cache/
+exports/
+web/
+tests/

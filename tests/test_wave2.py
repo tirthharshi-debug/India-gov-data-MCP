@@ -97,10 +97,14 @@ class TestCatalogWave2:
             assert search_local("solar", db_path=db) == []
             assert [e.resource_id for e in search_local("wind", db_path=db)] == ["r1"]
 
-            # Delete incrementally via trigger
+            # Delete incrementally via trigger (verify directly on catalog_fts so
+            # an empty catalog table does not trigger auto-seeding in search_local)
             conn.execute("DELETE FROM catalog WHERE resource_id = ?", ("r1",))
             conn.commit()
-            assert search_local("wind", db_path=db) == []
+            remaining = conn.execute(
+                "SELECT resource_id FROM catalog_fts WHERE catalog_fts MATCH '\"wind\"*'"
+            ).fetchall()
+            assert remaining == []
         finally:
             conn.close()
 
@@ -203,9 +207,9 @@ class TestIndexerWave2:
                         {"resource_id": "id-1", "title": "Dataset One Duplicate"},
                     ],
                 }
-            if offset == 100:
+            if offset == 3:
                 raise RuntimeError("transient 503")
-            if offset == 200:
+            if offset == 103:
                 return {
                     "total": 400,
                     "records": [
@@ -232,9 +236,9 @@ class TestIndexerWave2:
         assert stats["updated"] == 1  # id-2 updated on page 3
         # Ensures indexer passes page_retries=2 so client Retry-After handling runs
         assert all(r == 2 for _, r in seen_calls)
-        assert stats["next_offset"] == 202
+        assert stats["next_offset"] == 3
 
-        # Resume starts from saved checkpoint offset=202
+        # Resume retries the first gap even after a later successful page.
         resumed_offsets: list[int] = []
 
         async def fake_resume(
@@ -246,4 +250,4 @@ class TestIndexerWave2:
         with patch.object(indexer, "search_catalog_api", side_effect=fake_resume):
             await sync_catalog_with_stats(pages=1, query="agri", db_path=db, resume=True)
 
-        assert resumed_offsets == [202]
+        assert resumed_offsets == [3]

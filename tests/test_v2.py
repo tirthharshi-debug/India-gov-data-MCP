@@ -64,7 +64,7 @@ class TestFilterValueDiscovery:
         with patch.object(
             server.client,
             "fetch_all_records",
-            new=AsyncMock(return_value=(SAMPLE_MANDI_ROWS, len(SAMPLE_MANDI_ROWS))),
+            new=AsyncMock(return_value=server.client.FetchResult(SAMPLE_MANDI_ROWS, len(SAMPLE_MANDI_ROWS), 500)),
         ):
             res = await server.find_filter_values(
                 resource_id="9ef84268-d588-465a-a308-a864a43d0070",
@@ -85,15 +85,16 @@ class TestFilterValueDiscovery:
             *,
             filters: dict[str, str] | None = None,
             max_rows: int = 500,
-        ) -> tuple[list[dict[str, Any]], int]:
+            **kwargs: Any,
+        ) -> server.client.FetchResult:
             calls.append(filters)
             if filters == {"commodity": "Gram"}:
-                return [], 0
+                return server.client.FetchResult([], 0, max_rows)
             if filters is None:
-                return SAMPLE_MANDI_ROWS, len(SAMPLE_MANDI_ROWS)
+                return server.client.FetchResult(SAMPLE_MANDI_ROWS, len(SAMPLE_MANDI_ROWS), max_rows)
             if filters == {"commodity": "Bengal Gram(Gram)(Whole)"}:
-                return [SAMPLE_MANDI_ROWS[0]], 1
-            return [], 0
+                return server.client.FetchResult([SAMPLE_MANDI_ROWS[0]], 1, max_rows)
+            return server.client.FetchResult([], 0, max_rows)
 
         with patch.object(server.client, "fetch_all_records", side_effect=fake_fetch_all):
             res = await server.query_records(
@@ -114,14 +115,15 @@ class TestFilterValueDiscovery:
             *,
             filters: dict[str, str] | None = None,
             max_rows: int = 500,
-        ) -> tuple[list[dict[str, Any]], int]:
+            **kwargs: Any,
+        ) -> server.client.FetchResult:
             if filters == {"district": "Kozhikode"}:
-                return [], 0
+                return server.client.FetchResult([], 0, max_rows)
             if filters is None:
-                return SAMPLE_MANDI_ROWS, len(SAMPLE_MANDI_ROWS)
+                return server.client.FetchResult(SAMPLE_MANDI_ROWS, len(SAMPLE_MANDI_ROWS), max_rows)
             if filters == {"district": "Kozhikode(Calicut)"}:
-                return [SAMPLE_MANDI_ROWS[2]], 1
-            return [], 0
+                return server.client.FetchResult([SAMPLE_MANDI_ROWS[2]], 1, max_rows)
+            return server.client.FetchResult([], 0, max_rows)
 
         with patch.object(server.client, "fetch_all_records", side_effect=fake_fetch_all):
             res = await server.aggregate_dataset(
@@ -144,6 +146,10 @@ class TestFilterValueDiscovery:
 
 
 class TestExportDataset:
+    @pytest.fixture(autouse=True)
+    def export_root(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DATA_GOV_EXPORT_DIR", str(tmp_path))
+
     RAW_ROWS = [
         {"State Name": "Orissa", "Modal Price": "1200"},
         {"State Name": "Keralam", "Modal Price": "3100"},
@@ -180,13 +186,14 @@ class TestExportDataset:
         finally:
             con.close()
 
-    async def test_export_dataset_tool(self, tmp_path: Path) -> None:
+    async def test_export_dataset_tool(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DATA_GOV_API_KEY", "mock-export")
         out = tmp_path / "mandi.csv"
         with (
             patch.object(
                 server.client,
                 "fetch_all_records",
-                new=AsyncMock(return_value=(self.RAW_ROWS, 2)),
+                new=AsyncMock(return_value=server.client.FetchResult(self.RAW_ROWS, 2, 500)),
             ),
             patch.object(
                 server.client,
@@ -279,11 +286,11 @@ class TestSecurityHardening:
         with pytest.raises(ValueError, match="Invalid SQL identifier"):
             _safe_identifier("state; DROP TABLE data--")
 
-    def test_fts5_malformed_query_does_not_raise(self) -> None:
+    def test_fts5_malformed_query_does_not_raise(self, tmp_path: Path) -> None:
         from datagov_mcp.catalog import search_local
 
         # Special FTS5 syntax chars (-, :, *, parentheses, OR) should not raise OperationalError
-        res = search_local('mandi: (prices) -foo OR "bar*', limit=5)
+        res = search_local('mandi: (prices) -foo OR "bar*', limit=5, db_path=tmp_path / "catalog.db")
         assert isinstance(res, list)
 
     def test_export_rejects_traversal_and_bad_extension(self, tmp_path: Path) -> None:
@@ -293,4 +300,5 @@ class TestSecurityHardening:
         with pytest.raises(ValueError, match="extension"):
             export_records(rows, str(tmp_path / "wrong.txt"), fmt="csv")
         with pytest.raises(ValueError, match="sensitive system path"):
-            export_records(rows, r"C:\Windows\System32\evil.csv", fmt="csv")
+            system_file = r"C:\Windows\System32\evil.csv" if Path.cwd().drive else "/etc/evil.csv"
+            export_records(rows, system_file, fmt="csv")

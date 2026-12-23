@@ -8,7 +8,7 @@ Features
 * Redacts ``api-key`` query parameters from logs and exception messages.
 * Fails fast on non-retryable 4xx errors and respects ``Retry-After`` on 429.
 * Guards against non-JSON / HTML 200 responses from WAF/proxy layers.
-* Supports per-request ``ContextVar`` keys with ``DATA_GOV_API_KEY`` fallback.
+* Uses per-request HTTP credentials, with server-key fallback only by opt-in.
 """
 
 from __future__ import annotations
@@ -16,14 +16,16 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
 import os
 import re
+import traceback
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
-from dotenv import load_dotenv
-
-load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +37,20 @@ MAX_RETRIES = 1
 BACKOFF_FACTOR = 1.5
 MAX_RETRY_AFTER = 10.0
 MAX_CONCURRENCY = 4
+PAGINATION_TIMEOUT = 45.0
 _NON_RETRYABLE_STATUS = {400, 401, 403, 404}
-_API_KEY_PARAM_RE = re.compile(r"(?i)(api[-_]?key=)[^&\s\"']+")
+_RESOURCE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_API_KEY_PARAM_RE = re.compile(
+    r"""(api(?:[-_]|%2d|%5f)?key=)[^&\s"']+""", re.IGNORECASE
+)
+# Handle plain headers, repr(dict), and ASGI (bytes, bytes) header pairs.
+_CREDENTIAL_HEADER_RE = re.compile(
+    r"""((?:authorization["']?[ \t]*[:=,]|"""
+    r"""(?:x-(?:data-gov-)?)?api[-_]?key["']?[ \t]*[:,])"""
+    r"""[ \t]*(?:b?["'])?(?:(?:bearer|basic)[ \t]+)?)"""
+    r"""[^"'\r\n,}\]]+""",
+    re.IGNORECASE,
+)
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -59,8 +73,51 @@ class MissingApiKeyError(EnvironmentError):
 
 
 def _redact_secrets(text: str) -> str:
-    """Replace any ``api-key=...`` query parameter value with ``REDACTED``."""
-    return _API_KEY_PARAM_RE.sub(r"\1REDACTED", text)
+    """Mask credentials in URLs and HTTP header dumps."""
+    text = _API_KEY_PARAM_RE.sub(r"\1REDACTED", text)
+    return _CREDENTIAL_HEADER_RE.sub(r"\1REDACTED", text)
+
+
+class _SecretFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _redact_secrets(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            # Source lines and local variables may contain credentials outside
+            # a recognizable header or query parameter. Keep frame locations only.
+            kind, error, tb = record.exc_info
+            lines = ["Traceback (most recent call last):\n"]
+            for frame, lineno in traceback.walk_tb(tb):
+                code = frame.f_code
+                lines.append(f'  File "{code.co_filename}", line {lineno}, in {code.co_name}\n')
+            lines.extend(traceback.format_exception_only(kind, error))
+            record.exc_text = "".join(lines).rstrip()
+            record.exc_info = None
+        if record.exc_text:
+            record.exc_text = _redact_secrets(record.exc_text)
+        if record.stack_info:
+            record.stack_info = _redact_secrets(record.stack_info)
+        return True
+
+
+_SECRET_FILTER = _SecretFilter()
+
+
+def configure_http_logging() -> None:
+    """Suppress request traces and redact messages, including propagated logs."""
+    for name in ("httpx", "httpcore"):
+        transport = logging.getLogger(name)
+        transport.setLevel(logging.WARNING)
+        transport.addFilter(_SECRET_FILTER)
+    # Parent logger filters do not see records from child loggers.
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_SECRET_FILTER)
+
+
+def validate_resource_id(resource_id: str) -> str:
+    if not isinstance(resource_id, str) or not _RESOURCE_ID_RE.fullmatch(resource_id):
+        raise ValueError("Invalid resource_id: expected 1-128 ASCII letters, digits, '_' or '-'.")
+    return resource_id
 
 
 def _format_exception(exc: BaseException) -> str:
@@ -70,8 +127,18 @@ def _format_exception(exc: BaseException) -> str:
     return f"{exc_type}: {msg}" if msg else exc_type
 
 
+def _is_remote_http_mode() -> bool:
+    return _in_http_request.get() or os.getenv("DATA_GOV_REMOTE_HTTP", "").strip().lower() in (
+        "1", "true", "yes"
+    )
+
+
 def _api_key() -> str:
-    key = _request_api_key.get() or os.getenv("DATA_GOV_API_KEY", "")
+    key = _request_api_key.get().strip()
+    if not key and (
+        not _in_http_request.get() or os.getenv("DATA_GOV_ALLOW_ENV_KEY_OVER_HTTP") == "1"
+    ):
+        key = os.getenv("DATA_GOV_API_KEY", "").strip()
     if not key:
         raise MissingApiKeyError(
             "DATA_GOV_API_KEY is not set. "
@@ -84,7 +151,9 @@ def _api_key() -> str:
 def _build_client(timeout: httpx.Timeout | float = DEFAULT_TIMEOUT) -> httpx.AsyncClient:
     """Create an ``httpx.AsyncClient`` with HTTP/1.1 browser-compatible
     headers, bounded timeouts, and optional SSL verification bypass."""
-    verify = os.getenv("DATA_GOV_VERIFY_SSL", "1").lower() not in ("0", "false", "no")
+    verify = os.getenv("DATA_GOV_VERIFY_SSL", "1").strip().lower() not in ("0", "false", "no")
+    if not verify:
+        logger.warning("TLS certificate verification disabled by DATA_GOV_VERIFY_SSL.")
     return httpx.AsyncClient(
         base_url=BASE_URL,
         http2=False,
@@ -95,13 +164,22 @@ def _build_client(timeout: httpx.Timeout | float = DEFAULT_TIMEOUT) -> httpx.Asy
 
 
 def _parse_retry_after(header_value: str | None, fallback: float) -> float:
-    """Parse numeric ``Retry-After`` seconds, capped at ``MAX_RETRY_AFTER``."""
+    """Accept seconds or an HTTP date and return a finite, bounded delay."""
+    default = min(max(fallback, 0.0), MAX_RETRY_AFTER) if math.isfinite(fallback) else 0.0
     if not header_value:
-        return min(fallback, MAX_RETRY_AFTER)
+        return default
     try:
         delay = float(header_value.strip())
     except ValueError:
-        return min(fallback, MAX_RETRY_AFTER)
+        try:
+            retry_at = parsedate_to_datetime(header_value.strip())
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError, IndexError):
+            return default
+    if not math.isfinite(delay):
+        return default
     return min(max(delay, 0.0), MAX_RETRY_AFTER)
 
 
@@ -110,7 +188,7 @@ def _parse_total(data: dict[str, Any], fallback: int) -> int:
     raw = data.get("total", data.get("count", fallback))
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
 
 
@@ -208,6 +286,7 @@ async def fetch_resource(
     Returns the raw JSON payload including ``status``, ``count``, ``total``,
     ``records``, and ``field`` (schema metadata).
     """
+    validate_resource_id(resource_id)
     params: dict[str, Any] = {
         "api-key": _api_key(),
         "format": "json",
@@ -222,29 +301,54 @@ async def fetch_resource(
         return await _request_with_retry(client, f"/resource/{resource_id}", params)
 
 
+@dataclass
+class FetchResult:
+    """Coverage is relative to the remaining dataset, including rows beyond the cap."""
+
+    records: list[dict[str, Any]]
+    total: int
+    requested: int
+    offset: int = 0
+    failed_pages: int = 0
+    deadline_reached: bool = False
+
+    def __iter__(self):
+        # Keep existing two-value unpacking for callers that only need rows and total.
+        yield self.records
+        yield self.total
+
+    @property
+    def completeness(self) -> dict[str, Any]:
+        remaining = max(0, self.total - self.offset)
+        incomplete = self.deadline_reached or self.failed_pages > 0 or len(self.records) < remaining
+        return {
+            "complete": not incomplete,
+            "requested_rows": self.requested,
+            "received_rows": len(self.records),
+            "total_available": None if incomplete and not self.total else self.total,
+            "failed_page_count": self.failed_pages,
+            "truncated": incomplete,
+            "deadline_reached": self.deadline_reached,
+        }
+
+
 async def fetch_all_records(
     resource_id: str,
     *,
     filters: dict[str, str] | None = None,
     max_rows: int = 500,
     max_concurrency: int = MAX_CONCURRENCY,
-) -> tuple[list[dict[str, Any]], int]:
-    """Auto-paginate through a resource with bounded concurrency.
-
-    Fetches page 0 first to determine ``total``, then fetches remaining pages
-    concurrently up to *max_concurrency* while preserving partial results if a
-    subsequent page fails.
-
-    Returns
-    -------
-    records : list[dict]
-        The collected rows (each a dict of column->value).
-    total : int
-        The server-reported total number of matching rows.
-    """
+    offset: int = 0,
+    contiguous_only: bool = False,
+) -> FetchResult:
+    """Fetch disjoint ranges in order. Cursor callers stop at the first gap."""
+    offset = max(0, offset)
+    validate_resource_id(resource_id)
     api_key = _api_key()
     path = f"/resource/{resource_id}"
-    concurrency = max(1, max_concurrency)
+    concurrency = min(MAX_CONCURRENCY, max(1, max_concurrency))
+    if max_rows <= 0:
+        return FetchResult([], 0, 0, offset)
 
     def _build_params(offset: int, limit: int) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -258,60 +362,74 @@ async def fetch_all_records(
                 params[f"filters[{col}]"] = val
         return params
 
+    # Keep each concurrent range disjoint. Short replies advance only by the
+    # number received, including on later pages, so they leave no holes.
+    pages: dict[int, list[dict[str, Any]]] = {}
+    total = 0
+    failures = 0
+    budget = asyncio.timeout(PAGINATION_TIMEOUT)
+
     async with _build_client() as client:
-        first_batch = min(PAGE_SIZE, max_rows)
-        first_data = await _request_with_retry(client, path, _build_params(0, first_batch))
-        first_records = first_data.get("records", [])
-        if not isinstance(first_records, list) or not first_records:
-            return [], _parse_total(first_data, 0)
+        async def _fill_range(start: int, stop: int) -> None:
+            nonlocal failures
+            offset = start
+            while offset < stop:
+                try:
+                    data = await _request_with_retry(client, path, _build_params(offset, stop - offset))
+                except asyncio.CancelledError:
+                    failures += 1
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    logger.warning(
+                        "Partial pagination failure on %s offset=%d: %s",
+                        path, offset, _format_exception(exc),
+                    )
+                    return
+                rows = data.get("records")
+                if not isinstance(rows, list) or not rows:
+                    failures += 1
+                    return
+                pages[offset] = rows[:stop - offset]
+                offset += len(pages[offset])
 
-        total = _parse_total(first_data, len(first_records))
-        target = min(total, max_rows)
-        all_records: list[dict[str, Any]] = list(first_records)
+        try:
+            async with budget:
+                first_limit = min(PAGE_SIZE, max_rows)
+                try:
+                    data = await _request_with_retry(client, path, _build_params(offset, first_limit))
+                except (RuntimeError, httpx.HTTPError, TimeoutError) as exc:
+                    logger.warning("First page failed for %s: %s", path, _format_exception(exc))
+                    return FetchResult([], 0, max_rows, offset, failed_pages=1)
+                first = data.get("records")
+                total = max(0, _parse_total(data, 0))
+                if not isinstance(first, list) or not first:
+                    failed = not isinstance(first, list) or total > offset
+                    return FetchResult([], total, max_rows, offset, failed_pages=int(failed))
+                pages[offset] = first[:first_limit]
+                total = max(total, offset + len(pages[offset]))
+                target = min(total, offset + max_rows)
+                # Schedule only a bounded batch, even for very large totals.
+                for base in range(offset + len(pages[offset]), target, PAGE_SIZE * concurrency):
+                    batch_end = min(base + PAGE_SIZE * concurrency, target)
+                    async with asyncio.TaskGroup() as group:
+                        for start in range(base, batch_end, PAGE_SIZE):
+                            group.create_task(_fill_range(start, min(start + PAGE_SIZE, target)))
+                    if failures and contiguous_only:
+                        break
+        except TimeoutError:
+            if not budget.expired():
+                raise
+            if not pages:
+                failures = 1
+            logger.warning("Pagination deadline reached for %s after %.1fs", path, PAGINATION_TIMEOUT)
 
-        if len(all_records) >= target or len(first_records) < first_batch:
-            return all_records[:max_rows], total
-
-        offsets = list(range(len(first_records), target, PAGE_SIZE))
-        sem = asyncio.Semaphore(concurrency)
-
-        async def _fetch_page(offset: int) -> tuple[int, list[dict[str, Any]]]:
-            batch_size = min(PAGE_SIZE, max_rows - offset)
-            async with sem:
-                data = await _request_with_retry(client, path, _build_params(offset, batch_size))
-                recs = data.get("records", [])
-                return offset, recs if isinstance(recs, list) else []
-
-        results = await asyncio.gather(*(_fetch_page(off) for off in offsets), return_exceptions=True)
-
-        failed_pages = 0
-        ordered_pages: list[tuple[int, list[dict[str, Any]]]] = []
-        for offset, res in zip(offsets, results):
-            if isinstance(res, BaseException):
-                failed_pages += 1
-                logger.warning(
-                    "Partial pagination failure on %s offset=%d: %s",
-                    path,
-                    offset,
-                    _format_exception(res),
-                )
-            else:
-                ordered_pages.append(res)
-
-        ordered_pages.sort(key=lambda item: item[0])
-        for _, recs in ordered_pages:
-            all_records.extend(recs)
-
-        if failed_pages:
-            logger.warning(
-                "Returning %d partial records for %s (%d/%d follow-up pages failed).",
-                len(all_records),
-                path,
-                failed_pages,
-                len(offsets),
-            )
-
-        return all_records[:max_rows], total
+    records: list[dict[str, Any]] = []
+    for start in sorted(pages):
+        if contiguous_only and start != offset + len(records):
+            break
+        records.extend(pages[start])
+    return FetchResult(records, total, max_rows, offset, failures, budget.expired())
 
 
 async def search_catalog_api(

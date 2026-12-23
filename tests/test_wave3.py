@@ -110,7 +110,8 @@ class TestAnalyticsWave3:
 
 
 class TestServerWave3:
-    async def test_ttl_cache_reuses_schema_and_citation_title(self) -> None:
+    async def test_ttl_cache_reuses_schema_and_citation_title(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DATA_GOV_API_KEY", "mock-cache")
         server._clear_metadata_cache()
         schema_mock = AsyncMock(
             return_value={
@@ -143,7 +144,7 @@ class TestServerWave3:
         with patch.object(
             server.client,
             "fetch_all_records",
-            new=AsyncMock(return_value=(sample, 10)),
+            new=AsyncMock(return_value=server.client.FetchResult(sample[2:4], 10, 2, offset=2)),
         ):
             res = await server.query_records(
                 resource_id="res-proj",
@@ -161,16 +162,14 @@ class TestServerWave3:
 
     async def test_export_dataset_inline_in_remote_http_mode(self, tmp_path: Path) -> None:
         server._clear_metadata_cache()
-        server._METADATA_CACHE.set("title:res-remote", "Remote Test Dataset")
         out_path = tmp_path / "should_not_exist.csv"
         rows = [{"State": "Orissa", "Price": "1200"}]
 
         token = _in_http_request.set(True)
         try:
-            with patch.object(
-                server.client,
-                "fetch_all_records",
-                new=AsyncMock(return_value=(rows, 1)),
+            with (
+                patch.object(server.client, "fetch_all_records", new=AsyncMock(return_value=server.client.FetchResult(rows, 1, 500))),
+                patch.object(server.client, "fetch_resource", new=AsyncMock(return_value={})),
             ):
                 res = await server.export_dataset(
                     resource_id="res-remote",
@@ -200,7 +199,7 @@ class TestServerWave3:
         with patch.object(
             server.client,
             "fetch_all_records",
-            new=AsyncMock(return_value=(rows, 3)),
+            new=AsyncMock(return_value=server.client.FetchResult(rows, 3, 500)),
         ):
             res = await server.aggregate_dataset(
                 resource_id="res-agg",
@@ -218,7 +217,9 @@ class TestServerWave3:
 
 
 class TestHttpGatewayWave3:
-    async def test_cors_options_and_rate_limiting(self) -> None:
+    async def test_cors_options_and_rate_limiting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DATA_GOV_TRUSTED_PROXIES", "1")
+        monkeypatch.setenv("DATA_GOV_CORS_ORIGINS", "*")
         limiter = RateLimiter(max_requests=2, window_seconds=60.0)
         test_app = create_app(rate_limiter=limiter)
 

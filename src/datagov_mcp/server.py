@@ -20,25 +20,31 @@ Usage
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
-import os
+import secrets
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
+from dotenv import load_dotenv
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from datagov_mcp import catalog, client
 from datagov_mcp.analytics import (
     aggregate,
+    compute_time_series_summary,
     export_records,
     geographic_join_with_diagnostics,
     render_records_inline,
 )
-from datagov_mcp.client import MissingApiKeyError, _in_http_request
+from datagov_mcp.client import MissingApiKeyError, _is_remote_http_mode
 from datagov_mcp.normalizer import (
     build_column_mapping,
     get_canonical_state_map,
@@ -67,6 +73,22 @@ mcp = FastMCP(
 
 
 REMOTE_EXPORT_MAX_ROWS = 500
+_ANALYTICS_SLOT = asyncio.Semaphore(1)
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def _run_analytics(func: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """Serialize in-memory jobs without blocking the event loop."""
+    async with _ANALYTICS_SLOT:
+        worker = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Cancelling the caller cannot stop a running thread. Keep its slot
+            # until it exits so a disconnect cannot start overlapping databases.
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
 
 
 class _TTLCache:
@@ -103,18 +125,20 @@ class _TTLCache:
 
 
 _METADATA_CACHE = _TTLCache(max_size=128, ttl_seconds=300.0)
+_CACHE_SALT = secrets.token_bytes(32)
+
+
+def _metadata_scope(resource_id: str) -> str:
+    """Require credentials before cache access and never retain a raw key."""
+    client.validate_resource_id(resource_id)
+    credential = client._api_key()
+    scope = hashlib.blake2s(credential.encode(), key=_CACHE_SALT, digest_size=16).hexdigest()
+    return f"{scope}:{resource_id}"
 
 
 def _clear_metadata_cache() -> None:
     """Clear the in-memory schema/metadata TTL cache (used by tests)."""
     _METADATA_CACHE.clear()
-
-
-def _is_remote_http_mode() -> bool:
-    """Return True when serving a remote HTTP request or DATA_GOV_REMOTE_HTTP=1."""
-    if _in_http_request.get():
-        return True
-    return os.getenv("DATA_GOV_REMOTE_HTTP", "").strip().lower() in ("1", "true", "yes")
 
 
 def _missing_api_key_response() -> dict[str, str]:
@@ -152,19 +176,31 @@ async def _fetch_with_smart_filter_fallback(
     resource_id: str,
     filters: dict[str, str] | None,
     max_rows: int,
-) -> tuple[list[dict[str, Any]], int, dict[str, dict[str, str]]]:
+    *,
+    offset: int = 0,
+    contiguous_only: bool = False,
+) -> tuple[client.FetchResult, dict[str, dict[str, str]]]:
     """Fetch records with *filters*; if 0 rows return, sample to map snake_case
     filter keys back to original API keys and resolve unambiguous filter values,
     then retry once."""
-    records, total = await client.fetch_all_records(
-        resource_id, filters=filters, max_rows=max_rows,
-    )
+    async def fetch(selected: dict[str, str] | None) -> client.FetchResult:
+        return await client.fetch_all_records(
+            resource_id, filters=selected, max_rows=max_rows, offset=offset,
+            contiguous_only=contiguous_only,
+        )
+
+    page = await fetch(filters)
     resolved_filters: dict[str, dict[str, str]] = {}
 
-    if not records and filters:
-        sample_records, _ = await client.fetch_all_records(
+    if not page.records and filters and not page.total and page.completeness["complete"]:
+        sample = await client.fetch_all_records(
             resource_id, filters=None, max_rows=300,
         )
+        if sample.failed_pages or sample.deadline_reached:
+            return client.FetchResult(
+                [], 0, max_rows, offset, sample.failed_pages, sample.deadline_reached,
+            ), resolved_filters
+        sample_records = sample.records
         if sample_records:
             new_filters: dict[str, str] = {}
             for col, val in filters.items():
@@ -181,11 +217,13 @@ async def _fetch_with_smart_filter_fallback(
                     resolved_filters[col] = entry
 
             if resolved_filters:
-                records, total = await client.fetch_all_records(
-                    resource_id, filters=new_filters, max_rows=max_rows,
-                )
+                page = await fetch(new_filters)
 
-    return records, total, resolved_filters
+    return page, resolved_filters
+
+
+_READ_ONLY_OPEN = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
+_WRITE_OPEN = ToolAnnotations(readOnlyHint=False, openWorldHint=True)
 
 
 # ------------------------------------------------------------------
@@ -193,36 +231,20 @@ async def _fetch_with_smart_filter_fallback(
 # ------------------------------------------------------------------
 
 
-@mcp.tool()
-async def search_catalog(query: str, limit: int = 10) -> list[dict[str, str]]:
+@mcp.tool(annotations=_READ_ONLY_OPEN)
+async def search_catalog(
+    query: str,
+    limit: int = 10,
+    sector: str | None = None,
+    ministry: str | None = None,
+) -> list[dict[str, Any]]:
     """Search data.gov.in for datasets by keyword.
 
-    Returns up to *limit* matching datasets with their `resource_id`,
-    title, ministry/sector, and description.  Use this FIRST to discover
-    the `resource_id` you need before calling other tools.
-
-    **Examples of good queries:**
-    - ``"mandi prices agricultural commodities"``
-    - ``"air quality AQI pollution"``
-    - ``"census population state wise"``
-    - ``"electricity generation power"``
-    - ``"rural roads PMGSY"``
-
-    Parameters
-    ----------
-    query : str
-        Keywords to search for (e.g. ``"rainfall crop production"``).
-    limit : int
-        Maximum number of results to return (default 10, max 50).
-
-    Returns
-    -------
-    list[dict]
-        Each dict has keys: ``resource_id``, ``title``, ``description``,
-        ``ministry``, ``sector``, ``source``.
+    Uses exact/prefix FTS5 matching first, then domain synonym expansion when
+    needed. Optionally filter by ``sector`` or ``ministry``.
     """
     limit = min(max(limit, 1), 50)
-    return await catalog.search(query, limit=limit)
+    return await catalog.search(query, limit=limit, sector=sector, ministry=ministry)
 
 
 # ------------------------------------------------------------------
@@ -230,37 +252,12 @@ async def search_catalog(query: str, limit: int = 10) -> list[dict[str, str]]:
 # ------------------------------------------------------------------
 
 
-@mcp.tool()
-async def inspect_schema(resource_id: str) -> dict[str, Any]:
-    """Inspect the schema of a data.gov.in resource before querying it.
-
-    Fetches 5 sample rows, infers each column's type (``numeric``,
-    ``date``, ``state``, ``district``, or ``text``), and shows distinct
-    sample values for categorical columns so you know the exact casing
-    and spelling to use in filters.
-
-    **Always call this before** ``query_records`` or ``aggregate_dataset``
-    to avoid guessing column names or filter values.
-
-    Parameters
-    ----------
-    resource_id : str
-        The ``resource_id`` UUID from ``search_catalog`` results.
-
-    Returns
-    -------
-    dict
-        ``columns`` — list of column descriptors (name, snake_name,
-        inferred_type, sample_values).
-        ``sample_rows`` — 5 sample records with original keys.
-        ``total_records`` — server-reported total row count.
-        ``field_metadata`` — raw ``field`` array from the API if available.
-    """
-    cached_schema = _METADATA_CACHE.get(f"schema:{resource_id}")
-    if cached_schema is not None:
-        return cached_schema
-
+async def _inspect_schema_impl(resource_id: str) -> dict[str, Any]:
     try:
+        scope = _metadata_scope(resource_id)
+        cached_schema = _METADATA_CACHE.get(f"schema:{scope}")
+        if cached_schema is not None:
+            return cached_schema
         data = await client.fetch_resource_info(resource_id)
     except MissingApiKeyError:
         return _missing_api_key_response()
@@ -297,11 +294,17 @@ async def inspect_schema(resource_id: str) -> dict[str, Any]:
         response["column_collisions"] = collisions
 
     # Cache both full schema response and lightweight title metadata for citations
-    _METADATA_CACHE.set(f"schema:{resource_id}", response)
+    _METADATA_CACHE.set(f"schema:{scope}", response)
     title = data.get("title", data.get("label", ""))
     if title:
-        _METADATA_CACHE.set(f"title:{resource_id}", str(title))
+        _METADATA_CACHE.set(f"title:{scope}", str(title))
     return response
+
+
+@mcp.tool(annotations=_READ_ONLY_OPEN)
+async def inspect_schema(resource_id: str) -> dict[str, Any]:
+    """Inspect the schema of a data.gov.in resource before querying it."""
+    return await _inspect_schema_impl(resource_id)
 
 
 # ------------------------------------------------------------------
@@ -309,7 +312,7 @@ async def inspect_schema(resource_id: str) -> dict[str, Any]:
 # ------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_OPEN)
 async def query_records(
     resource_id: str,
     filters: dict[str, str] | None = None,
@@ -326,20 +329,17 @@ async def query_records(
     """
     max_rows = min(max(max_rows, 1), 5000)
     offset = max(offset, 0)
-    fetch_limit = min(offset + max_rows, 5000)
 
     try:
-        records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
-            resource_id, filters=filters, max_rows=fetch_limit,
+        page, resolved_filters = await _fetch_with_smart_filter_fallback(
+            resource_id, filters=filters, max_rows=max_rows, offset=offset, contiguous_only=True,
         )
     except MissingApiKeyError:
         return _missing_api_key_response()
 
-    # Slice using offset cursor
-    if offset:
-        records = records[offset : offset + max_rows]
-    else:
-        records = records[:max_rows]
+    records = page.records
+    end = offset + len(records)
+    next_offset = end if offset < end < page.total else None
 
     # Normalize keys consistently across all rows without overwriting collisions
     records, _, collisions = normalize_records_keys(records)
@@ -354,10 +354,11 @@ async def query_records(
 
     response: dict[str, Any] = {
         "resource_id": resource_id,
-        "total_available": total,
+        **page.completeness,
         "offset": offset,
         "rows_returned": len(records),
-        "has_more": (offset + len(records)) < total,
+        "has_more": next_offset is not None,
+        "next_offset": next_offset,
         "records": records,
     }
     if collisions:
@@ -376,7 +377,7 @@ async def query_records(
 # ------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_OPEN)
 async def aggregate_dataset(
     resource_id: str,
     group_by: str | list[str],
@@ -394,22 +395,25 @@ async def aggregate_dataset(
     variants before grouping.
     """
     try:
-        records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
+        page, resolved_filters = await _fetch_with_smart_filter_fallback(
             resource_id, filters=filters, max_rows=5000,
         )
     except MissingApiKeyError:
         return _missing_api_key_response()
 
+    records = page.records
     if not records:
         return {
+            **page.completeness,
             "resource_id": resource_id,
             "operation": operation,
             "rows_aggregated": 0,
             "results": [],
-            "note": "No records matched the given filters.",
+            "note": "No records matched the given filters." if page.completeness["complete"] else "Fetch incomplete.",
         }
 
-    result_rows = aggregate(
+    result_rows = await _run_analytics(
+        aggregate,
         records,
         group_by=group_by,
         metric_column=metric_column,
@@ -425,7 +429,7 @@ async def aggregate_dataset(
         "metric_column": metric_column,
         "order": order,
         "rows_aggregated": len(records),
-        "total_available": total,
+        **page.completeness,
         "results": result_rows,
     }
     if top_n is not None:
@@ -444,7 +448,7 @@ async def aggregate_dataset(
 # ------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_OPEN)
 async def join_on_geography(
     resource_id_a: str,
     resource_id_b: str,
@@ -482,17 +486,33 @@ async def join_on_geography(
         ``joined_rows`` — number of rows after the join.
     """
     try:
-        records_a, _ = await client.fetch_all_records(
+        page_a = await client.fetch_all_records(
             resource_id_a, filters=filters_a, max_rows=5000,
         )
-        records_b, _ = await client.fetch_all_records(
+        page_b = await client.fetch_all_records(
             resource_id_b, filters=filters_b, max_rows=5000,
         )
     except MissingApiKeyError:
         return _missing_api_key_response()
 
+    records_a, records_b = page_a.records, page_b.records
+    sources = {"a": page_a.completeness, "b": page_b.completeness}
+    incomplete = any(source["truncated"] for source in sources.values())
+    coverage = {
+        "sources": sources,
+        "complete": not incomplete,
+        "truncated": incomplete,
+        "deadline_reached": page_a.deadline_reached or page_b.deadline_reached,
+        "total_available": (
+            None if any(source["total_available"] is None for source in sources.values())
+            else page_a.total + page_b.total
+        ),
+        **{key: sum(source[key] for source in sources.values())
+           for key in ("requested_rows", "received_rows", "failed_page_count")},
+    }
     if not records_a or not records_b:
         return {
+            **coverage,
             "resource_id_a": resource_id_a,
             "resource_id_b": resource_id_b,
             "geo_level": geo_level,
@@ -503,7 +523,9 @@ async def join_on_geography(
             "note": "One or both datasets returned no records.",
         }
 
-    diag = geographic_join_with_diagnostics(records_a, records_b, geo_level=geo_level)
+    diag = await _run_analytics(
+        geographic_join_with_diagnostics, records_a, records_b, geo_level=geo_level
+    )
     joined = diag["joined_records"]
 
     return {
@@ -513,7 +535,9 @@ async def join_on_geography(
         "rows_a": len(records_a),
         "rows_b": len(records_b),
         "joined_rows": len(joined),
-        "truncated": diag["truncated"],
+        **coverage,
+        "complete": not (incomplete or diag["truncated"]),
+        "truncated": incomplete or diag["truncated"],
         "matched_keys": diag["matched_keys"],
         "unmatched_a": diag["unmatched_a"],
         "unmatched_b": diag["unmatched_b"],
@@ -533,19 +557,26 @@ async def _build_citation(
     filters: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Build an official citation dict, reusing cached metadata when available."""
-    cached_title = _METADATA_CACHE.get(f"title:{resource_id}")
-    if cached_title:
-        title = str(cached_title)
-    else:
-        title = resource_id
-        try:
+    client.validate_resource_id(resource_id)
+    title = resource_id
+    title_status = "unavailable"
+    try:
+        cache_key = f"title:{_metadata_scope(resource_id)}"
+        cached_title = _METADATA_CACHE.get(cache_key)
+        if cached_title:
+            title = str(cached_title)
+            title_status = "cached"
+        else:
             data = await client.fetch_resource(resource_id, limit=1)
             fetched_title = data.get("title", data.get("label", ""))
             if fetched_title:
                 title = str(fetched_title)
-                _METADATA_CACHE.set(f"title:{resource_id}", title)
-        except Exception:
-            logger.debug("Could not fetch title for %s", resource_id, exc_info=True)
+                title_status = "available"
+                _METADATA_CACHE.set(cache_key, title)
+    except MissingApiKeyError:
+        title_status = "api_key_required"
+    except Exception as exc:
+        logger.debug("Could not fetch title for %s (%s)", resource_id, type(exc).__name__)
 
     retrieved_at = datetime.now(timezone.utc).isoformat()
     url = f"https://data.gov.in/resource/{resource_id}"
@@ -567,13 +598,14 @@ async def _build_citation(
         "citation_text": citation_text,
         "resource_id": resource_id,
         "title": title,
+        "title_status": title_status,
         "url": url,
         "filters_applied": str(filters) if filters else "none",
         "retrieved_at": retrieved_at,
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_OPEN)
 async def get_citation(
     resource_id: str,
     filters: dict[str, str] | None = None,
@@ -607,7 +639,7 @@ async def get_citation(
 # ------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_OPEN)
 async def find_filter_values(
     resource_id: str,
     column: str,
@@ -641,7 +673,8 @@ async def find_filter_values(
     """
     sample_size = min(max(sample_size, 1), 2000)
     try:
-        records, _ = await client.fetch_all_records(resource_id, max_rows=sample_size)
+        page = await client.fetch_all_records(resource_id, max_rows=sample_size)
+        records = page.records
     except MissingApiKeyError:
         return _missing_api_key_response()
     resolved_col, values = _extract_column_values(records, column)
@@ -652,6 +685,7 @@ async def find_filter_values(
         "column": resolved_col,
         "search_term": search_term,
         "sample_rows_scanned": len(records),
+        **page.completeness,
         **match_info,
     }
 
@@ -661,7 +695,7 @@ async def find_filter_values(
 # ------------------------------------------------------------------
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_OPEN)
 async def export_dataset(
     resource_id: str,
     output_path: str,
@@ -701,27 +735,76 @@ async def export_dataset(
         max_rows = min(max(max_rows, 1), 10000)
 
     try:
-        records, total, resolved_filters = await _fetch_with_smart_filter_fallback(
+        page, resolved_filters = await _fetch_with_smart_filter_fallback(
             resource_id, filters=filters, max_rows=max_rows,
         )
     except MissingApiKeyError:
         return _missing_api_key_response()
 
+    records = page.records
+    if not records and (page.failed_pages or page.deadline_reached):
+        return {"resource_id": resource_id, "error": "fetch_incomplete", **page.completeness}
     if remote_mode:
-        export_info = render_records_inline(records, fmt=format)
+        export_info = await _run_analytics(render_records_inline, records, fmt=format)
     else:
-        export_info = export_records(records, output_path=output_path, fmt=format)
+        export_info = await _run_analytics(export_records, records, output_path=output_path, fmt=format)
     citation_info = await _build_citation(resource_id, filters=filters)
 
     result: dict[str, Any] = {
         **export_info,
         "resource_id": resource_id,
-        "total_available": total,
+        **page.completeness,
         "citation": citation_info["citation_text"],
     }
     if resolved_filters:
         result["resolved_filters"] = resolved_filters
     return result
+
+
+# ------------------------------------------------------------------
+# Tool 9: time_series_summary
+# ------------------------------------------------------------------
+
+
+@mcp.tool(annotations=_READ_ONLY_OPEN)
+async def time_series_summary(
+    resource_id: str,
+    period_column: str,
+    metric_column: str,
+    agg: str = "sum",
+    filters: dict[str, str] | None = None,
+    limit: int = 1000,
+) -> dict[str, Any]:
+    """Compute a DuckDB time-series summary for a data.gov.in resource.
+
+    Normalizes common period formats (``2023-24``, ``2023``, ``YYYY-MM``,
+    ISO/DMY dates), pre-aggregates per period, computes ``LAG()`` delta and
+    percent change safely via ``NULLIF``, returns ``min``/``max``/``avg``,
+    and detects missing periods for regular annual/FY/monthly sequences.
+    """
+    max_rows = min(max(limit, 1), 5000)
+    try:
+        page, resolved_filters = await _fetch_with_smart_filter_fallback(
+            resource_id, filters=filters, max_rows=max_rows,
+        )
+    except MissingApiKeyError:
+        return _missing_api_key_response()
+
+    summary = await _run_analytics(
+        compute_time_series_summary,
+        page.records,
+        period_column=period_column,
+        metric_column=metric_column,
+        agg=agg,  # type: ignore[arg-type]
+    )
+    response: dict[str, Any] = {
+        "resource_id": resource_id,
+        **page.completeness,
+        **summary,
+    }
+    if resolved_filters:
+        response["resolved_filters"] = resolved_filters
+    return response
 
 
 # ------------------------------------------------------------------
@@ -745,14 +828,34 @@ def featured_catalog_resource() -> str:
     )
 
 
+@mcp.resource("datagov://catalog/sectors")
+def catalog_sectors_resource() -> str:
+    """Normalized, tokenized sector counts from the local catalog SQLite DB."""
+    return json.dumps(catalog.get_sector_counts(), indent=2, ensure_ascii=False)
+
+
+@mcp.resource("datagov://dataset/{resource_id}/schema")
+async def dataset_schema_resource(resource_id: str) -> str:
+    """Cached or live schema metadata for a data.gov.in resource."""
+    schema = await _inspect_schema_impl(resource_id)
+    return json.dumps(schema, indent=2, ensure_ascii=False)
+
+
 # ------------------------------------------------------------------
 # MCP Prompts
 # ------------------------------------------------------------------
 
 
+def _prompt_text(value: str, limit: int = 128) -> str:
+    """Keep untrusted prompt arguments on a single bounded printable line."""
+    return "".join(ch if ch.isprintable() else " " for ch in value[:limit]).strip()
+
+
 @mcp.prompt()
 def compare_states(topic: str, state_a: str, state_b: str) -> str:
     """Guide the assistant to compare two Indian states on a public data topic."""
+    topic = _prompt_text(topic, 256)
+    state_a, state_b = _prompt_text(state_a), _prompt_text(state_b)
     return (
         f"Compare **{state_a}** and **{state_b}** on the topic: **{topic}**.\n\n"
         "Follow these steps strictly using the `india-gov-data-mcp` tools:\n"
@@ -768,6 +871,7 @@ def compare_states(topic: str, state_a: str, state_b: str) -> str:
 @mcp.prompt()
 def mandi_price_check(commodity: str, state: str = "Gujarat") -> str:
     """Guide the assistant to inspect and aggregate daily APMC mandi prices."""
+    commodity, state = _prompt_text(commodity), _prompt_text(state)
     mandi_rid = "9ef84268-d588-465a-a308-a864a43d0070"
     return (
         f"Check daily wholesale mandi prices for **{commodity}** in **{state}**.\n\n"
@@ -783,6 +887,24 @@ def mandi_price_check(commodity: str, state: str = "Gujarat") -> str:
     )
 
 
+@mcp.prompt()
+def dataset_audit(resource_id: str) -> str:
+    """Guide the assistant to audit a data.gov.in dataset for schema, coverage, and caveats."""
+    resource_id = _prompt_text(resource_id)
+    return (
+        f"Audit the `data.gov.in` dataset **`{resource_id}`**.\n\n"
+        "Follow these steps using the `india-gov-data-mcp` tools:\n"
+        f"1. Call `inspect_schema(resource_id={resource_id!r})` to review columns, inferred types, "
+        "`total_records`, and any `column_collisions`.\n"
+        f"2. Call `query_records(resource_id={resource_id!r}, max_rows=20)` to inspect actual row "
+        "values, missing/NA markers, and geographic spelling variants.\n"
+        "3. If a date/year/FY column exists, call `time_series_summary(...)` to detect missing periods "
+        "and period-over-period anomalies.\n"
+        f"4. Call `get_citation(resource_id={resource_id!r})` and summarize dataset quality, caveats, "
+        "and official provenance."
+    )
+
+
 # ------------------------------------------------------------------
 # Entry-point
 # ------------------------------------------------------------------
@@ -790,7 +912,9 @@ def mandi_price_check(commodity: str, state: str = "Gujarat") -> str:
 
 def main() -> None:
     """Launch the MCP server (called by ``india-gov-data-mcp`` CLI entry-point)."""
+    load_dotenv()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(name)s | %(message)s")
+    client.configure_http_logging()
     mcp.run()
 
 

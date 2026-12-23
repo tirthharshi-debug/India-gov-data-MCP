@@ -255,14 +255,15 @@ class TestServerErgonomics:
             *,
             filters: dict[str, str] | None = None,
             max_rows: int = 500,
-        ) -> tuple[list[dict[str, Any]], int]:
+            **kwargs: Any,
+        ) -> server.client.FetchResult:
             if filters == {"state_name": "kerala"}:
-                return [], 0
+                return server.client.FetchResult([], 0, max_rows)
             if filters is None:
-                return sample_rows, len(sample_rows)
+                return server.client.FetchResult(sample_rows, len(sample_rows), max_rows)
             if filters == {"State Name": "Kerala"}:
-                return [sample_rows[0]], 1
-            return [], 0
+                return server.client.FetchResult([sample_rows[0]], 1, max_rows)
+            return server.client.FetchResult([], 0, max_rows)
 
         with patch.object(server.client, "fetch_all_records", side_effect=fake_fetch_all):
             res = await server.query_records(
@@ -280,7 +281,8 @@ class TestServerErgonomics:
             "resolved_column": "State Name",
         }
 
-    async def test_inspect_schema_reports_union_keys_and_collisions(self) -> None:
+    async def test_inspect_schema_reports_union_keys_and_collisions(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DATA_GOV_API_KEY", "mock-schema")
         server._clear_metadata_cache()
         payload = {
             "total": 2,

@@ -1,7 +1,7 @@
 # india-gov-data-mcp
 
 [![PyPI version](https://img.shields.io/pypi/v/india-gov-data-mcp.svg)](https://pypi.org/project/india-gov-data-mcp/)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-purple.svg)](https://modelcontextprotocol.io/)
 
@@ -39,6 +39,8 @@ Connecting LLMs directly to `api.data.gov.in` typically fails in four ways. `ind
 
 ---
 
+Version **0.2.1** supports Python **3.11+** for local use and exposes **9 tools, 3 prompts, and 4 resources** over local stdio and remote HTTPS.
+
 ## Available MCP Tools
 
 | Tool | Description |
@@ -49,7 +51,8 @@ Connecting LLMs directly to `api.data.gov.in` typically fails in four ways. `ind
 | `query_records` | Auto-paginate past the 100-row API limit (up to `max_rows`), normalize keys to `snake_case`, canonicalize Indian State/District names, and auto-resolve unambiguous filters. |
 | `aggregate_dataset` | Load filtered records into in-memory DuckDB and compute deterministic `sum`, `avg`, `min`, `max`, or `count` grouped by any column. |
 | `join_on_geography` | Canonicalize Indian State/UT or District spelling variants across two datasets (e.g., `Orissa` ↔ `Odisha`, `Bangalore` ↔ `Bengaluru`) and inner-join via DuckDB. |
-| `export_dataset` | Export normalized records locally to `csv`, `json`, or `parquet` (via DuckDB `COPY ... TO`) with path-traversal protection and an official citation. |
+| `time_series_summary` | Summarize a metric over time, compare periods, and identify missing periods. |
+| `export_dataset` | Return CSV or JSON inline over HTTPS. Local stdio can write CSV, JSON, or Parquet files. |
 | `get_citation` | Generate a structured citation block with dataset title, `resource_id`, portal URL, applied filters, and ISO-8601 UTC retrieval timestamp. |
 
 ---
@@ -62,19 +65,28 @@ Connecting LLMs directly to `api.data.gov.in` typically fails in four ways. `ind
 
 ---
 
-## Installation
+## Remote HTTPS
+
+Choose Streamable HTTP in your MCP client and connect to `https://india-gov-data-mcp.onrender.com/mcp`. No local Python installation is required. Configure one of these headers in your client's secret settings for live data access.
+
+- `Authorization: Bearer YOUR_DATA_GOV_API_KEY`
+- `X-API-Key: YOUR_DATA_GOV_API_KEY`
+
+Check [service health](https://india-gov-data-mcp.onrender.com/health) if the first connection times out while Render wakes up. The server provides the prompts `compare_states`, `mandi_price_check`, and `dataset_audit`. Resources cover states, featured datasets, sectors, and an individual dataset’s schema.
+
+## Local installation
 
 ### Method 1: Zero-Install via `uvx` (Recommended)
 
 ```bash
-uvx india-gov-data-mcp --help
+uvx india-gov-data-mcp
 ```
 
 ### Method 2: Install Globally via `pip`
 
 ```bash
 pip install india-gov-data-mcp
-python -m datagov_mcp.server --help
+python -m datagov_mcp.server
 ```
 
 ### Method 3: Install from Source (GitHub)
@@ -99,7 +111,7 @@ Activate the virtual environment:
 Install in editable mode with dev dependencies and run the test suite:
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[dev,http]"
 pytest
 ```
 
@@ -252,8 +264,8 @@ Config file: `.vscode/mcp.json` (uses `promptString` inputs so API keys are neve
 
 - **Strict SQL Identifier Validation:** All dynamic DuckDB table and column identifiers are validated against `^[a-zA-Z_][a-zA-Z0-9_]*$` and quoted before query execution; SQLite FTS5 queries sanitize special syntax operators with a parameterized `LIKE` fallback.
 - **Export Path-Traversal Hardening:** `export_dataset` rejects `..` traversal, sensitive system directories, protected dotfiles (`.env`, `.git`), and mismatched file extensions (`.csv`, `.json`, `.parquet` only).
-- **Environment-Based Secrets:** API keys are read exclusively from `DATA_GOV_API_KEY` and never logged or committed.
-- **Verified Quality:** Backed by **100 `pytest` unit tests**, **`bandit`** static security analysis, and **`pip-audit`** dependency vulnerability scanning.
+- Local stdio reads `DATA_GOV_API_KEY`. Remote requests use their own headers by default.
+- CI runs pytest, Bandit, and pip-audit on Python 3.11 through 3.13 and builds the frontend.
 
 ---
 
