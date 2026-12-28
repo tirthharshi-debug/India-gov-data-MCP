@@ -3,119 +3,202 @@ export const LINKS = {
   healthUrl: "https://india-gov-data-mcp.onrender.com/health",
   github: "https://github.com/tirthharshi-debug/India-gov-data-MCP",
   pypi: "https://pypi.org/project/india-gov-data-mcp/",
-  dataGov: "https://www.data.gov.in/",
+  dataGov: "https://data.gov.in",
   license: "https://github.com/tirthharshi-debug/India-gov-data-MCP/blob/main/LICENSE",
 };
 
-export const VERSION = "0.2.1";
-
-export const ARCHITECTURE_CARDS = [
+export const WHY_LAYER_CARDS = [
   {
     id: "fts5",
-    title: "SQLite FTS5 catalog discovery",
+    index: "01",
+    category: "Dataset Discovery",
+    tag: "FTS5",
     tool: "search_catalog",
-    description:
-      "data.gov.in hides datasets behind UUID resource IDs. A local SQLite FTS5 index searches curated datasets immediately and falls back to the live catalog API when needed.",
+    withLayer: {
+      title: "Finds the right dataset",
+      description:
+        "Translates plain questions into exact government catalogs without memorizing IDs.",
+    },
+    withoutLayer: {
+      title: "Guesses wrong datasets",
+      description:
+        "AI hallucinates resource IDs or picks outdated files from memory.",
+    },
   },
   {
     id: "filters",
-    title: "Smart filter resolution",
+    index: "02",
+    category: "Name & Filter Matching",
+    tag: "Alias map",
     tool: "find_filter_values",
-    description:
-      "API filters are case-sensitive and include parenthetical names like Bengal Gram(Gram)(Whole). Fuzzy lookup and single-match fallback keep queries from returning empty rows.",
+    withLayer: {
+      title: "Understands real spelling",
+      description:
+        "Handles state, district, and name variants so queries don't come back empty.",
+    },
+    withoutLayer: {
+      title: "Breaks on typos & aliases",
+      description:
+        "Minor spelling differences silently return zero rows or incomplete answers.",
+    },
   },
   {
     id: "duckdb",
-    title: "In-memory DuckDB analytics",
+    index: "03",
+    category: "Safe Analytics",
+    tag: "DuckDB",
     tool: "aggregate_dataset",
-    description:
-      "Filtered rows load into a transient in-memory DuckDB instance to compute sum, avg, min, max, count, and state or district joins without bloating the model context.",
+    withLayer: {
+      title: "Summarizes big files safely",
+      description:
+        "Analyzes only the slice you need in memory instead of choking on huge tables.",
+    },
+    withoutLayer: {
+      title: "Overloads on raw CSVs",
+      description:
+        "Truncates rows mid-file or produces rough, inaccurate mental math.",
+    },
   },
   {
     id: "citations",
-    title: "Verifiable citations",
+    index: "04",
+    category: "Verifiable Citations",
+    tag: "Citations",
     tool: "get_citation",
+    withLayer: {
+      title: "Receipts on every claim",
+      description:
+        "Attaches official data.gov.in links and source metadata to every number.",
+    },
+    withoutLayer: {
+      title: "Unverifiable claims",
+      description:
+        "Delivers confident summaries with no traceable link back to official data.",
+    },
+  },
+];
+
+export const TOOL_BANDS = [
+  {
+    id: "find",
+    label: "Find & Match",
+    columns: 3,
+    items: [
+      {
+        name: "search_catalog",
+        title: "Find a dataset",
+        description: "Search public datasets by topic without IDs.",
+      },
+      {
+        name: "inspect_schema",
+        title: "Preview columns",
+        description: "See fields, dates, and categories before asking.",
+      },
+      {
+        name: "find_filter_values",
+        title: "Match exact spellings",
+        description: "Resolve state, district, and item names cleanly.",
+      },
+    ],
+  },
+  {
+    id: "analyze",
+    label: "Read & Compare",
+    columns: 2,
+    items: [
+      {
+        name: "query_records",
+        title: "Fetch matching rows",
+        description: "Read paginated records with clean column names.",
+      },
+      {
+        name: "aggregate_dataset",
+        title: "Summarize totals",
+        description: "Compute exact sums, averages, ranges, and counts.",
+      },
+      {
+        name: "join_on_geography",
+        title: "Compare by place",
+        description: "Join two datasets by normalized state or district.",
+      },
+      {
+        name: "time_series_summary",
+        title: "Track trends over time",
+        description: "Group values by period and flag missing years.",
+      },
+    ],
+  },
+  {
+    id: "verify",
+    label: "Verify & Export",
+    columns: 2,
+    items: [
+      {
+        name: "get_citation",
+        title: "Cite the source",
+        description: "Attach the official link, filters, and timestamp.",
+      },
+      {
+        name: "export_dataset",
+        title: "Download your slice",
+        description: "Output CSV or JSON online, or Parquet locally.",
+      },
+    ],
+  },
+];
+
+export const EXAMPLE_ITEMS = [
+  {
+    id: "compare_states",
+    category: "Education & health",
+    title: "Compare two states",
     description:
-      "Every citation block records the dataset title, resource_id, direct data.gov.in URL, applied filters, and ISO-8601 UTC retrieval timestamp.",
+      "Compare literacy, public health, or education indicators across two states with citations.",
+    example:
+      "Compare literacy rates and public health indicators between Kerala and Gujarat using data.gov.in, and cite the sources.",
+  },
+  {
+    id: "spending_gaps",
+    category: "Public spending",
+    title: "Track public spending & gaps",
+    description:
+      "Check allocated vs. utilized healthcare or drinking-water funds and flag missing years.",
+    example:
+      "Track allocated vs. utilized healthcare or drinking-water funds across recent years on data.gov.in, and flag missing periods.",
+  },
+  {
+    id: "dataset_audit",
+    category: "Data quality",
+    title: "Audit a dataset",
+    description:
+      "Check column coverage, freshness, and caveats before relying on a dataset's numbers.",
+    example:
+      "Audit the latest education or health dataset on data.gov.in: summarize columns, coverage, freshness, and caveats.",
   },
 ];
 
-export const TOOLS = [
-  { name: "search_catalog", summary: "Keyword search across local FTS5 seed/cache and live API" },
-  { name: "inspect_schema", summary: "Sample rows, inferred types, and categorical casing" },
-  { name: "find_filter_values", summary: "Exact, substring, and fuzzy filter string lookup" },
-  { name: "query_records", summary: "Auto-paginated fetch with snake_case and geo normalization" },
-  { name: "aggregate_dataset", summary: "Exact sum, avg, min, max, and count via DuckDB" },
-  { name: "join_on_geography", summary: "State or district inner join across normalized variants" },
-  { name: "time_series_summary", summary: "Summarize values by period and identify gaps" },
-  { name: "export_dataset", summary: "Remote HTTP supports inline CSV and JSON only. Parquet exports require local stdio." },
-  { name: "get_citation", summary: "Official portal URL, filters, and UTC timestamp" },
-];
-
-export const PROMPTS = [
-  { name: "compare_states", summary: "Compare two states on a topic" },
-  { name: "mandi_price_check", summary: "Check commodity prices in a state" },
-  { name: "dataset_audit", summary: "Review a dataset’s schema and data quality" },
-];
-
-export const RESOURCES = [
-  { name: "datagov://geography/states", summary: "Canonical state and union territory names" },
-  { name: "datagov://catalog/featured", summary: "Featured datasets" },
-  { name: "datagov://catalog/sectors", summary: "Catalog sectors" },
-  { name: "datagov://dataset/{id}/schema", summary: "Schema for a dataset ID" },
-];
-
-export const REMOTE_TABS = [
+export const RESOURCE_ITEMS = [
   {
-    id: "claude",
-    label: "Claude",
-    hint: "Add via Claude Code CLI or paste the Server URL into Claude custom connector settings.",
-    code: `claude mcp add --transport http india-gov-data-mcp \\
-  https://india-gov-data-mcp.onrender.com/mcp \\
-  --header "Authorization: Bearer YOUR_DATA_GOV_API_KEY"`,
-    note: "You can also pass X-API-Key instead of Authorization: Bearer.",
+    name: "datagov://geography/states",
+    title: "State & UT directory",
+    description:
+      "Standard names and spelling variants for all 36 Indian states and union territories.",
   },
   {
-    id: "chatgpt",
-    label: "ChatGPT",
-    hint: "Open Settings, Connectors (Developer Mode), and create a custom MCP connector.",
-    code: `Server URL:      https://india-gov-data-mcp.onrender.com/mcp
-Authentication:  No authentication (keyless seed catalog search)
-Live API header: Authorization: Bearer YOUR_DATA_GOV_API_KEY
-                 or X-API-Key: YOUR_DATA_GOV_API_KEY`,
-    note: "No authentication lets ChatGPT browse the built-in SQLite FTS5 seed catalog. Live record queries require your free DATA_GOV_API_KEY.",
+    name: "datagov://catalog/featured",
+    title: "Featured datasets",
+    description:
+      "Curated starter list of high-demand public datasets from data.gov.in.",
   },
   {
-    id: "cursor",
-    label: "Cursor",
-    hint: "Add to ~/.cursor/mcp.json (or %USERPROFILE%\\.cursor\\mcp.json on Windows).",
-    code: `{
-  "mcpServers": {
-    "india-gov-data-mcp": {
-      "url": "https://india-gov-data-mcp.onrender.com/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_DATA_GOV_API_KEY"
-      }
-    }
-  }
-}`,
-    note: "Restart Cursor after saving mcp.json. Retry once if the Render free tier is waking up.",
+    name: "datagov://catalog/sectors",
+    title: "Topic categories",
+    description: "Normalized sector counts across the indexed catalog.",
   },
   {
-    id: "antigravity",
-    label: "Antigravity",
-    hint: "Add to ~/.gemini/config/mcp_config.json (or %USERPROFILE%\\.gemini\\config\\mcp_config.json on Windows).",
-    code: `{
-  "mcpServers": {
-    "india-gov-data-mcp": {
-      "serverUrl": "https://india-gov-data-mcp.onrender.com/mcp",
-      "headers": {
-        "X-API-Key": "YOUR_DATA_GOV_API_KEY"
-      }
-    }
-  }
-}`,
-    note: "Both X-API-Key and Authorization: Bearer headers are accepted by the HTTP server.",
+    name: "datagov://dataset/{resource_id}/schema",
+    title: "Saved column layout",
+    description: "Cached or live column structure for any dataset ID.",
   },
 ];
 
@@ -131,32 +214,3 @@ export const LOCAL_CONFIG_CODE = `{
     }
   }
 }`;
-
-export const LOCAL_SYNC_CODE = `datagov-sync-catalog --pages 15`;
-
-export const EXAMPLE_PROMPTS = [
-  {
-    category: "Road safety",
-    prompt:
-      "Search data.gov.in for state-wise road accident datasets, inspect the schema, summarize recent figures for Gujarat, and include the official citation.",
-    tools: ["search_catalog", "inspect_schema", "get_citation"],
-  },
-  {
-    category: "Census 2011 literacy",
-    prompt:
-      "Find the State-wise Literacy Rate (Census 2011) dataset, compare Kerala and Bihar across total, male, and female rates, and cite the source.",
-    tools: ["search_catalog", "aggregate_dataset", "get_citation"],
-  },
-  {
-    category: "Mandi prices",
-    prompt:
-      "Using the daily mandi prices dataset, resolve the exact commodity name for gram in Gujarat, compute average modal_price by district, and include a citation.",
-    tools: ["find_filter_values", "aggregate_dataset", "get_citation"],
-  },
-  {
-    category: "CPCB air quality",
-    prompt:
-      "Search for real-time CPCB Air Quality Index data, inspect the schema, filter stations in Maharashtra and Karnataka, and export the cleaned rows to exports/aqi.csv.",
-    tools: ["search_catalog", "query_records", "export_dataset"],
-  },
-];

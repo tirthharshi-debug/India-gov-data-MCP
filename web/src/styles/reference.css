@@ -1,0 +1,336 @@
+/* Tight, balanced multi-column Reference index (zero wide empty gaps) */
+
+.ref-section {
+  background: var(--canvas-alt);
+  transition: background-color 0.2s ease;
+}
+
+.ref-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px 32px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 16px;
+}
+
+.ref-heading {
+  margin-bottom: 20px;
+}
+
+.ref-tabs {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  margin-bottom: -1px;
+}
+
+.ref-tab-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  padding: 12px 0 18px;
+  font: 550 0.89rem/1 var(--font-sans);
+  letter-spacing: -0.005em;
+  color: var(--ink-subtle);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.16s ease;
+}
+
+.ref-tab-btn:hover {
+  color: var(--ink);
+}
+
+.ref-tab-btn.is-active {
+  color: var(--ink);
+}
+
+.ref-tab-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--ink);
+}
+
+.ref-helper {
+  margin: 0 0 26px;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--ink-quiet);
+}
+
+.ref-content {
+  width: 100%;
+}
+
+/* Tools: 3 balanced top-aligned architectural columns (zero 800px blank gaps) */
+.ref-tool-columns {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(20px, 2.6vw, 32px);
+  align-items: stretch;
+}
+
+.ref-tool-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ref-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 2px 12px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+.ref-col-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 600 0.84rem/1.2 var(--font-sans);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.ref-col-title svg {
+  color: var(--accent-data);
+  flex-shrink: 0;
+}
+
+.ref-col-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ref-tool-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 10px;
+  margin-inline: -10px;
+  border-radius: 8px;
+  border-bottom: 1px solid var(--hairline-soft);
+  transition: background-color 0.15s ease;
+}
+
+.ref-tool-item:last-child {
+  border-bottom: 0;
+}
+
+.ref-tool-item:hover {
+  background: var(--surface);
+}
+
+.ref-tool-item strong {
+  font: 600 0.9rem/1.3 var(--font-sans);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.ref-tool-item p {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--ink-secondary);
+}
+
+.ref-tool-item code {
+  margin-top: 4px;
+  align-self: flex-start;
+  font: 400 0.72rem/1.2 var(--font-mono);
+  color: var(--accent-data);
+}
+
+/* Examples: Symmetrical 3-column starter prompt grid */
+.ref-examples-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(16px, 2vw, 22px);
+  align-items: stretch;
+}
+
+.ref-example-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 22px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--specular-top);
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.ref-example-card:hover {
+  border-color: var(--hairline-accent);
+  background: var(--surface);
+}
+
+.ref-example-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ref-example-tag {
+  font: 500 0.65rem/1 var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent-data);
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: var(--accent-data-soft);
+}
+
+.ref-example-card h3 {
+  margin: 0;
+  font: 600 0.98rem/1.28 var(--font-sans);
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.ref-example-prompt {
+  margin: 0;
+  font: 400 0.87rem/1.56 var(--font-sans);
+  color: var(--ink-secondary);
+}
+
+.ref-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline);
+  background: var(--surface-tint);
+  color: var(--ink);
+  font: 550 0.72rem/1 var(--font-sans);
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.ref-copy-btn:hover {
+  border-color: var(--hairline-accent);
+  color: var(--accent-data);
+}
+
+.ref-copy-btn.is-copied {
+  border-color: var(--accent-data);
+  background: var(--accent-data);
+  color: var(--on-data);
+}
+
+.ref-examples-footnote {
+  margin: 18px 0 0;
+  font-size: 0.79rem;
+  color: var(--ink-quiet);
+}
+
+/* Resources: Tight 2x2 hairline-divided matrix */
+.ref-resources-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--hairline);
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.ref-resource-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 24px 26px;
+  background: var(--surface);
+  transition: background-color 0.16s ease;
+}
+
+.ref-resource-card:hover {
+  background: var(--surface-tint);
+}
+
+.ref-resource-copy strong {
+  display: block;
+  font: 600 0.96rem/1.3 var(--font-sans);
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  margin-bottom: 5px;
+}
+
+.ref-resource-copy p {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.52;
+  color: var(--ink-secondary);
+  max-width: 48ch;
+}
+
+.ref-resource-uri {
+  align-self: flex-start;
+  font: 400 0.74rem/1.35 var(--font-mono);
+  color: var(--accent-data);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 960px) {
+  .ref-tool-columns,
+  .ref-examples-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .ref-tool-columns,
+  .ref-examples-grid,
+  .ref-resources-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ref-tabs {
+    gap: 18px;
+  }
+
+  .ref-tab-btn {
+    font-size: 0.84rem;
+    padding: 10px 0 14px;
+  }
+
+  .ref-resource-card {
+    padding: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ref-tab-btn,
+  .ref-tool-item,
+  .ref-example-card,
+  .ref-resource-card,
+  .ref-copy-btn {
+    transition: none !important;
+  }
+}

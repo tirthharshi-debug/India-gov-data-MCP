@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@lobehub/icons": "^6.21.0",
+    "three": "^0.188.0"
+  }
+}

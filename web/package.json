@@ -9,9 +9,15 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fontsource-variable/manrope": "^5.3.2",
+    "@fontsource/instrument-serif": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@lobehub/icons-static-svg": "^1.107.0",
     "lucide-react": "^0.511.0",
+    "motion": "^15.0.3",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.5.0",

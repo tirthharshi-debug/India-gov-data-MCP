@@ -16,5 +16,14 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        // Cache geometry and Three.js independently of UI changes.
+        manualChunks: {
+          "india-paths": ["./src/assets/indiaPaths.js"],
+          three: ["three"],
+        },
+      },
+    },
   },
 });
