@@ -1,15 +1,99 @@
+# Version control & CI
 .git
-.venv
-__pycache__
-*.py[cod]
-*.db
+.gitignore
+.github
+.dockerignore
+
+# Secrets & environment variables
 .env
+.env.*
+**/*.env
+**/*.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+mcp_config.local.json
+.mcp.local.json
+
+# Python bytecode, virtualenvs & packaging
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+**/*.so
+.venv
+venv
+env
+ENV
 dist
 build
+wheels
+pip-wheel-metadata
 *.egg-info
-*.db-wal
-*.db-shm
-.pytest_cache/
-exports/
-web/
-tests/
+*.egg
+
+# Testing, linting & coverage caches
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.tox
+.nox
+.coverage
+.coverage.*
+htmlcov
+coverage.xml
+
+# Databases, caches & exports (snapshot is fetched at build time)
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+**/*.sqlite
+**/*.sqlite3
+**/*.duckdb
+**/*.duckdb.wal
+**/*.wal
+exports
+
+# Frontend, Node & non-runtime directories
+web
+tests
+node_modules
+package.json
+package-lock.json
+.vite
+.turbo
+.vercel
+
+# Docker / compose metadata
+Dockerfile*
+docker-compose*
+compose*.yml
+compose*.yaml
+
+# Logs, scratch & temp files
+**/*.log
+**/*.tmp
+**/*.bak
+**/*.orig
+**/*.swp
+**/*.swo
+**/*~
+scratch
+tmp
+
+# Local reference folders (never ship in image)
+CSS-Realistic-Water-master
+Mountain-main
+
+# IDE & OS metadata
+.vscode
+.idea
+*.sublime-workspace
+*.sublime-project
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
