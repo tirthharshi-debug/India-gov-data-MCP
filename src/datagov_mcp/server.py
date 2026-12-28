@@ -3,7 +3,7 @@ FastMCP server exposing 6 tools for India's Open Government Data portal.
 
 Each tool is documented with rich docstrings so that an AI agent (Claude,
 GPT, etc.) can discover datasets, inspect schemas, fetch records, run exact
-aggregations, join datasets on geography, and produce citations — all
+aggregations, join datasets on geography, and produce citations, all
 without hallucinating math or guessing column names.
 
 Usage
@@ -481,9 +481,9 @@ async def join_on_geography(
     Returns
     -------
     dict
-        ``joined_records`` — list of merged row dicts.
-        ``rows_a`` / ``rows_b`` — source row counts.
-        ``joined_rows`` — number of rows after the join.
+        ``joined_records``: list of merged row dicts.
+        ``rows_a`` / ``rows_b``: source row counts.
+        ``joined_rows``: number of rows after the join.
     """
     try:
         page_a = await client.fetch_all_records(
@@ -626,10 +626,10 @@ async def get_citation(
     Returns
     -------
     dict
-        ``citation_text`` — human-readable citation string.
-        ``resource_id`` — the dataset identifier.
-        ``url`` — direct link to the dataset on data.gov.in.
-        ``retrieved_at`` — ISO-8601 UTC timestamp.
+        ``citation_text``: human-readable citation string.
+        ``resource_id``: the dataset identifier.
+        ``url``: direct link to the dataset on data.gov.in.
+        ``retrieved_at``: ISO-8601 UTC timestamp.
     """
     return await _build_citation(resource_id, filters=filters)
 

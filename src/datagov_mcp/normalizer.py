@@ -424,7 +424,7 @@ def infer_column_type(values: list[Any], col_name: str = "") -> str:
     if date_count / len(non_null) >= 0.6:
         return "date"
 
-    # State check — by name hints or value matching
+    # State check: by name hints or value matching
     state_hints = {"state", "state_name", "state_ut", "state_or_ut", "statename"}
     if col_name in state_hints:
         return "state"
@@ -432,7 +432,7 @@ def infer_column_type(values: list[Any], col_name: str = "") -> str:
     if state_match / len(non_null) >= 0.5:
         return "state"
 
-    # District check — by name hints
+    # District check: by name hints
     district_hints = {"district", "district_name", "districtname"}
     if col_name in district_hints:
         return "district"

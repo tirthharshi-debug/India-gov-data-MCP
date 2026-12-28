@@ -111,7 +111,7 @@ def entry_from_api_record(rec: dict[str, Any], *, source: str = "api") -> Catalo
 
 
 # ---------------------------------------------------------------------------
-# Curated seed index — high-value, well-known datasets
+# Curated seed index: high-value, well-known datasets
 # ---------------------------------------------------------------------------
 
 SEED_INDEX: list[CatalogEntry] = [
@@ -133,7 +133,7 @@ SEED_INDEX: list[CatalogEntry] = [
     ),
     CatalogEntry(
         resource_id="d6525529-ebf9-4cd5-b77f-aab5ccb1e8c3",
-        title="PMGSY Road Construction Progress — Pradhan Mantri Gram Sadak Yojana",
+        title="PMGSY Road Construction Progress (Pradhan Mantri Gram Sadak Yojana)",
         description="State-wise and district-wise progress of rural road construction under PMGSY including sanctioned length, completed length, and habitations connected.",
         ministry="Ministry of Rural Development",
         sector="Infrastructure",
@@ -181,7 +181,7 @@ SEED_INDEX: list[CatalogEntry] = [
     ),
     CatalogEntry(
         resource_id="4a46ef0b-5ef6-437d-a3ae-0dbb14e57944",
-        title="Health Infrastructure — Hospitals, PHCs, CHCs, Sub-Centres",
+        title="Health Infrastructure: Hospitals, PHCs, CHCs, Sub-Centres",
         description="State and district-wise count of government hospitals, PHCs (Primary Health Centres), CHCs, sub-centres and beds availability.",
         ministry="Ministry of Health and Family Welfare",
         sector="Health",
@@ -197,7 +197,7 @@ SEED_INDEX: list[CatalogEntry] = [
     ),
     CatalogEntry(
         resource_id="80be9e14-7cbc-4bbb-b2a3-de3025b1b7f8",
-        title="Water Quality Monitoring Data — CPCB",
+        title="Water Quality Monitoring Data (CPCB)",
         description="Station-wise water quality parameters (BOD, DO, pH, coliform) for rivers, lakes, and groundwater across India.",
         ministry="Ministry of Jal Shakti",
         sector="Environment",

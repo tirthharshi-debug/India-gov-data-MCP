@@ -1,4 +1,4 @@
-"""Tests for datagov_mcp.normalizer — snake_case, state/district canonicalization, type inference."""
+"""Tests for datagov_mcp.normalizer: snake_case, state/district canonicalization, type inference."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ class TestNormalizeRecordKeys:
 
 
 class TestNormalizeState:
-    """State/UT canonicalization — the workhorse of geographic joins."""
+    """State/UT canonicalization: the workhorse of geographic joins."""
 
     def test_all_canonical_names_map_to_themselves(self) -> None:
         for state in CANONICAL_STATES:

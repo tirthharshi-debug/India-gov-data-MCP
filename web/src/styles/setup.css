@@ -1,4 +1,4 @@
-/* Open Supabase-style 2-column quickstart — zero double-numbered redundancy */
+/* Open Supabase-style 2-column quickstart (zero double-numbered redundancy) */
 
 .setup-section {
   position: relative;
@@ -18,21 +18,19 @@
   pointer-events: none;
   z-index: 0;
   background-image:
-    linear-gradient(
-      180deg,
+    linear-gradient(180deg,
       rgba(248, 250, 252, 0.72) 0%,
       rgba(248, 250, 252, 0.0) 9%,
       rgba(248, 250, 252, 0.0) 80%,
       rgba(248, 250, 252, 0.62) 93%,
-      #f8fafc 100%
-    ),
+      #f8fafc 100%),
     url("../assets/himalayan-mist-matte.webp");
   background-size: cover;
   background-position: left 78%;
   background-repeat: no-repeat;
 }
 
-.setup-section > .container {
+.setup-section>.container {
   position: relative;
   z-index: 1;
 }
@@ -117,7 +115,7 @@
   z-index: 1;
 }
 
-/* Primary copy bar — crisp elevated white tray inside the cool canvas */
+/* Primary copy bar: crisp elevated white tray inside the cool canvas */
 .setup-primary-bar {
   width: 100%;
   display: flex;
@@ -529,6 +527,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   .setup-mode-btn,
   .setup-copy-primary,
   .api-key-trigger,

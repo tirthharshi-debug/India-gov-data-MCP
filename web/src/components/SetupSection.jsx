@@ -105,7 +105,7 @@ const HOSTED_CLIENTS = [
 const API_KEY_STEPS = [
   "Sign in or register on data.gov.in",
   "Open your account / API key section to generate a free key",
-  "Paste it into your env / server config—keep it private",
+  "Paste it into your env / server config; keep it private",
 ];
 
 const PILL_SPRING = { type: "spring", stiffness: 400, damping: 32 };

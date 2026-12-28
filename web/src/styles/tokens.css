@@ -1,5 +1,5 @@
 /* ============================================================================
- * CIVIC COBALT — 60-30-10 LIGHT SYSTEM (Light-only, unified across Hero + body)
+ * CIVIC COBALT: 60-30-10 LIGHT SYSTEM (Light-only, unified across Hero + body)
  * ----------------------------------------------------------------------------
  *   60% Ground & Surfaces : #F8FAFC canvas · #F1F5F9 alt · #FFFFFF cards
  *   30% Ink & Structure   : #0F172A ink · #475569 secondary · #E2E8F0 hairlines
@@ -24,7 +24,7 @@
   --font-sans: Manrope, system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  /* 60% — Crisp cool porcelain canvas & pure white surfaces */
+  /* 60%: Crisp cool porcelain canvas & pure white surfaces */
   --canvas: #F8FAFC;
   --canvas-alt: #F1F5F9;
   --surface: #FFFFFF;
@@ -34,7 +34,7 @@
   --surface-tint: #F8FAFC;
   --surface-without: #F1F5F9;
 
-  /* 30% — Deep slate ink & clean structural hairlines */
+  /* 30%: Deep slate ink & clean structural hairlines */
   --ink: #0F172A;
   --ink-secondary: #475569;
   --ink-subtle: #64748B;
@@ -44,7 +44,7 @@
   --hairline-soft: rgba(15, 23, 42, 0.06);
   --hairline-strong: #CBD5E1;
 
-  /* 10% — Single signature accent: Civic Cobalt (WCAG AA >= 5.17:1 on #FFFFFF) */
+  /* 10%: Single signature accent, Civic Cobalt (WCAG AA >= 5.17:1 on #FFFFFF) */
   --accent: #2563EB;
   --accent-hover: #1D4ED8;
   --accent-ink: #1D4ED8;

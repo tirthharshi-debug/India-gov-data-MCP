@@ -1,4 +1,4 @@
-"""Tests for datagov_mcp.analytics — DuckDB aggregations and geographic joins."""
+"""Tests for datagov_mcp.analytics: DuckDB aggregations and geographic joins."""
 
 from __future__ import annotations
 

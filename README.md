@@ -11,7 +11,7 @@ Open-source Model Context Protocol (MCP) server giving AI agents direct, queryab
 
 ## What Is `data.gov.in` & What Can You Search?
 
-**`data.gov.in`** is the **Open Government Data (OGD) Platform India**, set up by the **National Informatics Centre (NIC)** under the **Ministry of Electronics and Information Technology (MeitY)** in line with the **National Data Sharing and Accessibility Policy (NDSAP)**. It serves as a single-window portal where central ministries, departments, and state governments publish shareable, non-sensitive public datasets and APIs—generally made available under the **Government Open Data License – India (GODL)**—for research, analytics, journalism, and application building.
+**`data.gov.in`** is the **Open Government Data (OGD) Platform India**, set up by the **National Informatics Centre (NIC)** under the **Ministry of Electronics and Information Technology (MeitY)** in line with the **National Data Sharing and Accessibility Policy (NDSAP)**. It serves as a single-window portal where central ministries, departments, and state governments publish shareable, non-sensitive public datasets and APIs (generally made available under the **Government Open Data License – India (GODL)**) for research, analytics, journalism, and application building.
 
 ### What Data It Provides
 The portal hosts public datasets across central and state bodies at national, state, and district levels across domains such as:
@@ -32,10 +32,10 @@ With this MCP server connected to your AI agent, you can ask natural-language qu
 
 Connecting LLMs directly to `api.data.gov.in` typically fails in four ways. `india-gov-data-mcp` solves each of them at the protocol layer:
 
-1. **Opaque UUID Resource IDs** — `data.gov.in` exposes 150,000+ datasets behind opaque UUIDs (e.g., `9ef84268-d588-465a-a308-a864a43d0070`). Our local **SQLite FTS5** seed/cache index paired with live catalog search lets agents discover datasets by natural-language keywords.
-2. **Exact-String Filter Traps** — The API enforces strict, case-sensitive filter matching (e.g., `"gram"` returns 0 rows when the dataset stores `"Bengal Gram(Gram)(Whole)"`, or `"Kozhikode"` vs `"Kozhikode(Calicut)"`). `find_filter_values` and automatic smart-fallback resolution discover and apply the exact API strings.
-3. **Token Bloat & Arithmetic Hallucinations** — Dumping thousands of raw JSON rows into an LLM context window wastes tokens and leads to mental-math errors. An embedded in-memory **DuckDB** analytical engine (`aggregate_dataset` and `join_on_geography`) computes exact `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, and normalized State/District joins deterministically.
-4. **Missing Data Provenance** — Every analysis needs verifiable attribution. `get_citation` returns the official ministry, dataset title, `resource_id`, portal URL, applied filters, and UTC retrieval timestamp.
+1. **Opaque UUID Resource IDs:** `data.gov.in` exposes 150,000+ datasets behind opaque UUIDs (e.g., `9ef84268-d588-465a-a308-a864a43d0070`). Our local **SQLite FTS5** seed/cache index paired with live catalog search lets agents discover datasets by natural-language keywords.
+2. **Exact-String Filter Traps:** The API enforces strict, case-sensitive filter matching (e.g., `"gram"` returns 0 rows when the dataset stores `"Bengal Gram(Gram)(Whole)"`, or `"Kozhikode"` vs `"Kozhikode(Calicut)"`). `find_filter_values` and automatic smart-fallback resolution discover and apply the exact API strings.
+3. **Token Bloat & Arithmetic Hallucinations:** Dumping thousands of raw JSON rows into an LLM context window wastes tokens and leads to mental-math errors. An embedded in-memory **DuckDB** analytical engine (`aggregate_dataset` and `join_on_geography`) computes exact `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, and normalized State/District joins deterministically.
+4. **Missing Data Provenance:** Every analysis needs verifiable attribution. `get_citation` returns the official ministry, dataset title, `resource_id`, portal URL, applied filters, and UTC retrieval timestamp.
 
 ---
 

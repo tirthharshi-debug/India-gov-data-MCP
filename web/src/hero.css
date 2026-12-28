@@ -277,7 +277,7 @@
   }
 }
 
-/* Floating state readout pill positioned bottom-right — NEVER covers Lakshadweep */
+/* Floating state readout pill positioned bottom-right (NEVER covers Lakshadweep) */
 .stage-state-badge {
   position: absolute;
   right: max(var(--page-gutter), calc((100% - var(--content-max)) / 2));

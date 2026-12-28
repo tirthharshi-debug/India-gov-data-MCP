@@ -79,7 +79,7 @@
   z-index: 1;
 }
 
-/* Right stacked editorial rows — dramatic serif numerals + crisp rounded hover */
+/* Right stacked editorial rows: dramatic serif numerals + crisp rounded hover */
 .why-ledger {
   border-top: 1px solid var(--hairline-strong);
   border-bottom: 1px solid var(--hairline);
