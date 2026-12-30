@@ -4,12 +4,13 @@ import json
 import httpx
 import pytest
 
-from datagov_mcp import analytics, client, server, server_http
+from datagov_mcp import analytics, catalog, client, server, server_http
 
 
 @pytest.fixture
 def incident_gateway(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_GOV_CATALOG_DB", str(tmp_path / "incident.db"))
+    monkeypatch.setattr(catalog, "BUNDLED_SNAPSHOT_PATH", tmp_path / "no-snapshot.db")
     monkeypatch.setattr(client, "PAGE_SIZE", 1)
     monkeypatch.setattr(client, "MAX_PAGE_BYTES", 2048)
     health = "12345678-abcd-4321-aaaa-123456789012"
