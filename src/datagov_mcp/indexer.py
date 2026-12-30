@@ -35,6 +35,7 @@ from datagov_mcp.catalog import (
     _upsert_entries_stats,
     entry_from_api_record,
     get_db_path,
+    is_junk_entry,
 )
 from datagov_mcp.client import PAGE_SIZE, search_catalog_api
 
@@ -45,8 +46,11 @@ SECTOR_WEIGHTED_QUERIES: list[tuple[str, int]] = [
     ("mandi prices", 3),
     ("road accidents", 3),
     ("literacy", 2),
+    ("literacy rate census", 2),
     ("education budget", 2),
     ("health hospital", 3),
+    ("NFHS health", 3),
+    ("SRS sample registration", 2),
     ("air quality AQI", 3),
     ("rainfall", 2),
     ("GDP", 2),
@@ -56,21 +60,19 @@ SECTOR_WEIGHTED_QUERIES: list[tuple[str, int]] = [
 ]
 
 
-def _extract_entries(payload: dict[str, Any]) -> list[CatalogEntry]:
-    """Extract CatalogEntry objects from a catalog API response payload."""
-    raw_items = (
-        payload.get("records")
-        or payload.get("results")
-        or payload.get("data")
-        or []
-    )
-    if not isinstance(raw_items, list):
-        return []
+def _raw_page(payload: dict[str, Any]) -> list[Any]:
+    for field in ("records", "results", "data"):
+        if isinstance(payload.get(field), list):
+            return payload[field]
+    raise ValueError("Catalog page has no record array")
 
+
+def _extract_entries(payload: dict[str, Any]) -> list[CatalogEntry]:
+    raw_items = _raw_page(payload)
     entries: list[CatalogEntry] = []
     for rec in raw_items:
         entry = entry_from_api_record(rec, source="api")
-        if entry is not None:
+        if entry is not None and not is_junk_entry(entry):
             entries.append(entry)
     return entries
 
@@ -127,6 +129,7 @@ async def sync_catalog_with_stats(
         "pages_succeeded": 0,
         "pages_failed": 0,
         "raw_records_seen": 0,
+        "rejected_entries": 0,
         "unique_records_seen": 0,
         "inserted": 0,
         "updated": 0,
@@ -159,6 +162,7 @@ async def sync_catalog_with_stats(
                     limit=PAGE_SIZE,
                     retries=page_retries,
                 )
+                raw_items = _raw_page(payload)
             except Exception as exc:
                 # Probe later pages, but leave the durable checkpoint at the first gap.
                 offset += PAGE_SIZE
@@ -175,12 +179,13 @@ async def sync_catalog_with_stats(
 
             consecutive_failures = 0
             entries = _extract_entries(payload)
-            if not entries:
+            if not raw_items:
                 print(f"  -> No more entries returned at page {page + 1}; done.")
                 break
 
             stats["pages_succeeded"] += 1
-            stats["raw_records_seen"] += len(entries)
+            stats["raw_records_seen"] += len(raw_items)
+            stats["rejected_entries"] += len(raw_items) - len(entries)
             for e in entries:
                 seen_ids.add(e.resource_id)
 
@@ -188,7 +193,6 @@ async def sync_catalog_with_stats(
             stats["inserted"] += inserted
             stats["updated"] += updated
 
-            raw_items = payload.get("records") or payload.get("results") or payload.get("data")
             offset += len(raw_items)
             if not stats["pages_failed"]:
                 _save_checkpoint(conn, query, offset)
@@ -225,6 +229,8 @@ async def sync_sector_weighted(
     plan = queries if queries is not None else SECTOR_WEIGHTED_QUERIES
     totals = {
         "queries_run": 0,
+        "rejected_entries": 0,
+        "raw_records_seen": 0,
         "pages_attempted": 0,
         "pages_succeeded": 0,
         "pages_failed": 0,
@@ -242,7 +248,7 @@ async def sync_sector_weighted(
             max_consecutive_failures=max_consecutive_failures,
             page_retries=page_retries,
         )
-        for key in ("pages_attempted", "pages_succeeded", "pages_failed", "inserted", "updated"):
+        for key in ("pages_attempted", "pages_succeeded", "pages_failed", "inserted", "updated", "rejected_entries", "raw_records_seen"):
             totals[key] += st[key]
     return totals
 

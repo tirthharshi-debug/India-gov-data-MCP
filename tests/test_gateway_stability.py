@@ -157,7 +157,7 @@ def test_monthly_gap_and_sparse_geography():
     result = analytics.compute_time_series_summary(rows, "month", "amount")
     assert result["missing_periods"] == ["2023-05"]
     rows = [{} for _ in range(99)] + [{"state": "Orissa", "district": "Bangalore"}]
-    assert normalizer.normalize_geo_in_records(rows)[99] == {"state": "Odisha", "district": "Bengaluru"}
+    assert normalizer.normalize_geo_in_records(rows)[99] == {"state": "Odisha", "district": "Bengaluru", "state_original": "Orissa", "district_original": "Bangalore"}
 
 
 async def test_remote_worker_uses_smaller_duckdb_settings():

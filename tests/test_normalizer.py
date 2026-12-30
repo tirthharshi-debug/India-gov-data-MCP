@@ -102,7 +102,7 @@ class TestNormalizeState:
             ("NCT of Delhi", "Delhi"),
             ("New Delhi", "Delhi"),
             ("A & N Islands", "Andaman and Nicobar Islands"),
-            ("Daman & Diu", "Dadra and Nagar Haveli and Daman and Diu"),
+            ("Daman & Diu", "Daman and Diu"),
             # Casing
             ("TAMIL NADU", "Tamil Nadu"),
             ("tamil nadu", "Tamil Nadu"),

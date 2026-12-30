@@ -73,6 +73,6 @@ PY
 
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+    CMD ["python", "-c", "import urllib.request; from datagov_mcp.server_http import _env_int; urllib.request.urlopen('http://127.0.0.1:%d/health' % _env_int('PORT', 8000, 1, 65535), timeout=3).close()"]
 
 CMD ["python", "-m", "datagov_mcp.server_http"]

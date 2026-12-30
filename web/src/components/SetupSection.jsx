@@ -31,7 +31,7 @@ const HOSTED_CLIENTS = [
       },
       {
         label: "Set auth & enable",
-        text: "Pick No sign-in or API key, then toggle on via + → Connectors:",
+        text: "No sign-in is browse-only. For record queries, choose API key and enter your data.gov.in key:",
         code: "Send as: Authorization: Bearer",
       },
     ],
@@ -49,7 +49,7 @@ const HOSTED_CLIENTS = [
       },
       {
         label: "Add URL & create plugin",
-        text: "Paste the URL above, pick No authentication, accept the warning, and click Create as a plugin.",
+        text: "Paste the URL above, pick No authentication for browse-only access (record queries require a data.gov.in API key), accept the warning, and click Create as a plugin.",
       },
       {
         label: "Use in a chat",

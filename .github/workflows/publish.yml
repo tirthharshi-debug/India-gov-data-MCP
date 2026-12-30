@@ -30,6 +30,32 @@ jobs:
           python -m build
           twine check dist/*
 
+      - name: Verify release and installed wheel
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os, tomllib, zipfile, email
+          from pathlib import Path
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          if os.environ["RELEASE_TAG"] not in (version, "v" + version):
+              raise SystemExit("Release tag must match package version")
+          wheel, = Path("dist").glob("*.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              metadata, = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+              if email.message_from_bytes(archive.read(metadata))["Version"] != version:
+                  raise SystemExit("Wheel version mismatch")
+          PY
+          python -m venv /tmp/wheel-smoke
+          /tmp/wheel-smoke/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-smoke/bin/python - <<'PY'
+          import subprocess
+          result = subprocess.run(["/tmp/wheel-smoke/bin/india-gov-data-mcp"], input="", text=True, capture_output=True, timeout=30)
+          if result.returncode:
+              raise SystemExit(result.stderr)
+          PY
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:

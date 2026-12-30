@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -28,6 +29,15 @@ from datagov_mcp.normalizer import (
 # ---------------------------------------------------------------------------
 # 1. client.py hardening
 # ---------------------------------------------------------------------------
+
+
+class StreamMock:
+    def __init__(self):
+        self.get = AsyncMock()
+
+    @asynccontextmanager
+    async def stream(self, method, path, params):
+        yield await self.get(path, params=params)
 
 
 def _make_response(
@@ -72,7 +82,7 @@ class TestClientHardening:
     async def test_non_retryable_4xx_fails_fast_and_redacts(self, status_code: int) -> None:
         secret = "SUPER_SECRET_KEY_XYZ"
         url = f"https://api.data.gov.in/resource/r1?api-key={secret}&format=json"
-        mock_http = AsyncMock()
+        mock_http = StreamMock()
         mock_http.get.return_value = _make_response(status_code, url, text="err")
 
         with pytest.raises(RuntimeError) as exc_info:
@@ -86,7 +96,7 @@ class TestClientHardening:
 
     async def test_429_respects_retry_after(self) -> None:
         url = "https://api.data.gov.in/resource/r1?api-key=k&format=json"
-        mock_http = AsyncMock()
+        mock_http = StreamMock()
         mock_http.get.side_effect = [
             _make_response(429, url, text="rate limited", headers={"Retry-After": "0.25"}),
             _make_response(200, url, json_data={"records": [{"a": 1}], "total": 1}),
@@ -101,7 +111,7 @@ class TestClientHardening:
 
     async def test_non_json_html_200_response_raises_clean_error(self) -> None:
         url = "https://api.data.gov.in/resource/r1?api-key=secret&format=json"
-        mock_http = AsyncMock()
+        mock_http = StreamMock()
         mock_http.get.return_value = _make_response(
             200,
             url,
@@ -113,7 +123,7 @@ class TestClientHardening:
             await _request_with_retry(mock_http, "/resource/r1", {"api-key": "secret"}, retries=0)
 
     async def test_blank_timeout_exception_includes_class_name(self) -> None:
-        mock_http = AsyncMock()
+        mock_http = StreamMock()
         mock_http.get.side_effect = httpx.ReadTimeout("")
 
         with pytest.raises(RuntimeError, match="ReadTimeout"):

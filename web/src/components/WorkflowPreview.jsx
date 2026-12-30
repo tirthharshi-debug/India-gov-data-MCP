@@ -230,9 +230,9 @@ export function WorkflowPreview() {
                         <code>
                           <span className="tok-punc">{"{\n"}</span>
                           {"  "}
-                          <span className="tok-key">"query"</span>
+                          <span className="tok-key">"resource_id"</span>
                           <span className="tok-punc">: </span>
-                          <span className="tok-str">"district literacy rate parity"</span>
+                          <span className="tok-str">"a3ddc24d-80df-45a3-a3d3-7c3c0ea2d51c"</span>
                           <span className="tok-punc">{",\n"}</span>
                           {"  "}
                           <span className="tok-key">"filters"</span>
@@ -243,9 +243,9 @@ export function WorkflowPreview() {
                           <span className="tok-str">"Kerala"</span>
                           <span className="tok-punc">{"\n  },\n"}</span>
                           {"  "}
-                          <span className="tok-key">"sort"</span>
+                          <span className="tok-key">"max_rows"</span>
                           <span className="tok-punc">: </span>
-                          <span className="tok-str">"literacy_rate desc"</span>
+                          <span className="tok-str">10</span>
                           <span className="tok-punc">{"\n}"}</span>
                         </code>
                       </pre>
@@ -396,7 +396,7 @@ export function WorkflowPreview() {
                           <div>
                             <span className="preview-kicker preview-kicker-verified">
                               <CheckCircle2 size={12} aria-hidden="true" />
-                              Verified provenance
+                              Illustrative citation
                             </span>
                             <h3>District-wise Literacy Rate &amp; Gender Parity (Census 2011)</h3>
                           </div>
@@ -416,7 +416,7 @@ export function WorkflowPreview() {
                           </div>
                           <div>
                             <dt>Applied filter</dt>
-                            <dd>state=Kerala · sort=literacy_rate desc</dd>
+                            <dd>state=Kerala · max_rows=10</dd>
                           </div>
                           <div>
                             <dt>Portal</dt>

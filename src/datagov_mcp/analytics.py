@@ -10,7 +10,9 @@ columns.
 
 from __future__ import annotations
 
+from collections import Counter
 import csv
+import tempfile
 import json
 import logging
 import math
@@ -23,9 +25,9 @@ from typing import Any, Literal, TextIO
 import duckdb
 
 from datagov_mcp._paths import reject_links
-from datagov_mcp.client import _is_remote_http_mode
+from datagov_mcp.client import MAX_OUTPUT_BYTES, SIZE_HINT, UpstreamError, _is_remote_http_mode
 from datagov_mcp.normalizer import (
-    iso_timestamp_date, normalize_geo_in_records, normalize_records_keys, to_snake_case,
+    parse_numeric, iso_timestamp_date, normalize_geo_in_records, normalize_records_keys, to_snake_case,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,26 +56,6 @@ def _connect_duckdb() -> duckdb.DuckDBPyConnection:
 # ---------------------------------------------------------------------------
 
 
-_NA_MARKERS = {
-    "",
-    "na",
-    "n/a",
-    "n.a.",
-    "nd",
-    "n.d.",
-    "nil",
-    "null",
-    "none",
-    "-",
-    "--",
-    "\u2014",
-    "not available",
-    "nan",
-    "inf",
-    "-inf",
-}
-_CURRENCY_RE = re.compile(r"(?i)(?:rs\.?|inr|[\u20b9$\u20ac\u00a3])")
-
 
 def _coerce_numeric(records: list[dict[str, Any]], column: str) -> list[dict[str, Any]]:
     """Return new record dicts with *column* coerced to finite float or None.
@@ -81,31 +63,7 @@ def _coerce_numeric(records: list[dict[str, Any]], column: str) -> list[dict[str
     Does not mutate caller-supplied dicts. Strips commas, currency symbols,
     and trailing ``%`` signs, and converts common NA markers to ``None``.
     """
-    out: list[dict[str, Any]] = []
-    for rec in records:
-        copied = dict(rec)
-        val = copied.get(column)
-        if val is None or isinstance(val, bool):
-            copied[column] = None
-        elif isinstance(val, (int, float)):
-            copied[column] = float(val) if math.isfinite(val) else None
-        else:
-            raw_str = str(val).strip()
-            if raw_str.lower() in _NA_MARKERS:
-                copied[column] = None
-            else:
-                cleaned = _CURRENCY_RE.sub("", raw_str)
-                cleaned = cleaned.replace(",", "").replace(" ", "").rstrip("%").strip()
-                if cleaned.lower() in _NA_MARKERS:
-                    copied[column] = None
-                else:
-                    try:
-                        parsed = float(cleaned)
-                        copied[column] = parsed if math.isfinite(parsed) else None
-                    except ValueError:
-                        copied[column] = None
-        out.append(copied)
-    return out
+    return [{**rec, column: parse_numeric(rec.get(column))} for rec in records]
 
 
 _IDENTIFIER_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -172,11 +130,15 @@ def _fetch_dicts(cur: duckdb.DuckDBPyConnection) -> list[dict[str, Any]]:
         return []
     cols = [desc[0] for desc in cur.description]
     rows: list[dict[str, Any]] = []
-    for row in cur.fetchall():
+    budget = MAX_OUTPUT_BYTES
+    for row in iter(cur.fetchone, None):
         clean_row = {
             c: (None if isinstance(v, float) and not math.isfinite(v) else v)
             for c, v in zip(cols, row)
         }
+        budget -= len(json.dumps(clean_row, ensure_ascii=False).encode("utf-8")) + 2
+        if budget < 0:
+            raise UpstreamError("size_limit", SIZE_HINT)
         rows.append(clean_row)
     return rows
 
@@ -337,6 +299,9 @@ def geographic_join_with_diagnostics(
             "unmatched_a_count": len(unmatched_a_all), "unmatched_b_count": len(unmatched_b_all),
         }
 
+    counts_a = Counter(tuple(row[c] for c in columns_a) for row in records_a)
+    counts_b = Counter(tuple(row[c] for c in columns_b) for row in records_b)
+    repeated = sorted(k for k in counts_a if counts_a[k] > 1 and counts_b[k] > 1)
     cap = max(1, int(max_output_rows))
     con = _connect_duckdb()
     try:
@@ -370,6 +335,7 @@ def geographic_join_with_diagnostics(
         if truncated:
             rows = rows[:cap]
         return {
+            "many_to_many_keys": repeated[:MAX_DIAGNOSTIC_KEYS],
             "joined_records": rows,
             "truncated": truncated,
             "max_output_rows": cap,
@@ -409,14 +375,11 @@ def _detect_geo_col(records: list[dict[str, Any]], level: str) -> str | None:
         "state": ["state", "state_name", "state_ut", "state_or_ut", "statename"],
         "district": ["district", "district_name", "districtname"],
     }
-    for k in keys:
-        if k in hints.get(level, []):
-            return k
-    # Substring match
-    for k in keys:
-        if level in k:
-            return k
-    return None
+    candidates = [k for k in keys if k in hints.get(level, []) or (
+        k.startswith(level + "_") and "name" in k and not k.endswith("_original"))]
+    if len(candidates) > 1:
+        raise ValueError(f"Ambiguous {level} columns: {candidates}")
+    return candidates[0] if candidates else None
 
 
 ALLOWED_EXPORT_FORMATS = {"csv", "json", "parquet"}
@@ -440,7 +403,7 @@ def _validate_export_path(output_path: str, fmt_clean: str) -> Path:
     if not output_path or not output_path.strip():
         raise ValueError("output_path must be a non-empty file path.")
 
-    root_dir = os.getenv("DATA_GOV_EXPORT_DIR") or str(Path.cwd())
+    root_dir = os.getenv("DATA_GOV_EXPORT_DIR") or str(Path.cwd() / "exports")
     if any(p.replace("\\", "/").startswith("//") for p in (output_path, root_dir)):
         raise ValueError("UNC paths are not allowed for exports.")
     raw_path = Path(output_path)
@@ -500,7 +463,7 @@ def export_records(
 ) -> dict[str, Any]:
     """Export *records* (normalized to snake_case) to CSV, JSON, or Parquet.
 
-    Paths are confined to DATA_GOV_EXPORT_DIR (default: current directory).
+    Paths are confined to DATA_GOV_EXPORT_DIR (default: ./exports).
     CSV text starting with =, +, -, @, tab, or CR gets a leading apostrophe
     to prevent spreadsheet formula interpretation. JSON and Parquet retain raw text.
     """
@@ -518,22 +481,35 @@ def export_records(
     path.parent.mkdir(parents=True, exist_ok=True)
     reject_links(path)
 
-    if fmt_clean == "csv":
-        with path.open("w", encoding="utf-8", newline="") as f:
-            _write_csv(f, normalized)
-    elif fmt_clean == "json":
-        with path.open("w", encoding="utf-8") as f:
-            json.dump(normalized, f, indent=2, ensure_ascii=False, default=str)
-    elif fmt_clean == "parquet":
-        if not normalized:
-            raise ValueError("Cannot export 0 records to Parquet format.")
-        con = _connect_duckdb()
-        try:
-            _load_table(con, "export_data", normalized)
-            escaped = str(path.resolve()).replace("'", "''")
-            con.execute(f"COPY export_data TO '{escaped}' (FORMAT PARQUET)")
-        finally:
-            con.close()
+    if path.exists():
+        raise FileExistsError(f"Export already exists: {path.name}")
+    fd, temporary = tempfile.mkstemp(prefix=".export-", suffix=path.suffix, dir=path.parent)
+    os.close(fd)
+    pending = Path(temporary)
+    try:
+        if fmt_clean in {"csv", "json"}:
+            with pending.open("w", encoding="utf-8", newline="") as stream:
+                if fmt_clean == "csv":
+                    _write_csv(stream, normalized)
+                else:
+                    json.dump(_json_safe(normalized), stream, ensure_ascii=False, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+        else:
+            if not normalized:
+                raise ValueError("Cannot export 0 records to Parquet format.")
+            con = _connect_duckdb()
+            try:
+                _load_table(con, "export_data", normalized)
+                escaped = str(pending).replace("'", "''")
+                con.execute(f"COPY export_data TO '{escaped}' (FORMAT PARQUET)")
+            finally:
+                con.close()
+        reject_links(path)
+        # Publishing a hard link is atomic and fails if the destination exists.
+        os.link(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
 
     return {
         "output_path": str(path.resolve()),
@@ -569,18 +545,28 @@ def render_records_inline(
     normalized, _, _ = normalize_records_keys(records)
     normalized = normalize_geo_in_records(normalized)
 
-    if fmt_clean == "csv":
-        buf = io.StringIO()
-        _write_csv(buf, normalized)
+    class BoundedBuffer(io.StringIO):
+        size = 0
+
+        def write(self, value: str) -> int:
+            self.size += len(value.encode("utf-8"))
+            if self.size > MAX_OUTPUT_BYTES:
+                raise UpstreamError("size_limit", SIZE_HINT)
+            return super().write(value)
+
+    with BoundedBuffer() as buf:
+        if fmt_clean == "csv":
+            _write_csv(buf, normalized)
+        else:
+            json.dump(_json_safe(normalized), buf, indent=2, ensure_ascii=False,
+                      default=str, allow_nan=False)
         content = buf.getvalue()
-    else:
-        content = json.dumps(_json_safe(normalized), indent=2, ensure_ascii=False, default=str, allow_nan=False)
 
     return {
         "mode": "inline",
         "format": fmt_clean,
         "rows_exported": len(normalized),
-        "content_bytes": len(content.encode("utf-8")),
+        "content_bytes": buf.size,
         "content": content,
     }
 
@@ -592,12 +578,20 @@ _ISO_DATE_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$")
 _DMY_DATE_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$")
 
 
-def _normalize_period(raw: Any) -> tuple[str, str, int | None]:
+def _normalize_period(raw: Any, field_context: str = "") -> tuple[str, str, int | None]:
     """Normalize a period label into ``(key, kind, sort_int)``."""
     text = str(raw).strip() if raw is not None else ""
     if not text:
         return "", "empty", None
 
+    fy_context = bool(re.search(r"\bfy\b|financial|fiscal", field_context.replace("_", " "), re.I))
+    explicit_fy = text.lower().startswith("fy ")
+    if explicit_fy or fy_context:
+        match = _FY_RE.fullmatch(text[3:].strip() if explicit_fy else text)
+        if match:
+            start, end = int(match[1]), match[2]
+            if end in (str(start + 1), f"{(start + 1) % 100:02d}"):
+                return f"{start}-{end[-2:]}", "fy", start
     m = _YEAR_RE.match(text)
     if m:
         yr = int(m.group(1))
@@ -685,6 +679,9 @@ def compute_time_series_summary(
             "metric_column": metric_column,
             "aggregation": op,
             "period_kind": "empty",
+            "gap_detection_ran": False,
+            "comparisons_enabled": False,
+            "discarded_numeric_values": 0,
             "rows_processed": 0,
             "periods_count": 0,
             "summary": {"min": None, "max": None, "avg": None, "first_period": None, "last_period": None},
@@ -717,7 +714,7 @@ def compute_time_series_summary(
     kinds: set[str] = set()
     sort_ints: list[int] = []
     for rec in coerced:
-        key, kind, sort_int = _normalize_period(rec.get(p_col))
+        key, kind, sort_int = _normalize_period(rec.get(p_col), p_col)
         if not key:
             continue
         kinds.add(kind)
@@ -767,6 +764,9 @@ def compute_time_series_summary(
             f"ORDER BY period_sort ASC NULLS LAST, period_key ASC"
         )
         series = _fetch_dicts(con.execute(series_sql))
+        if detected_kind in {"mixed", "text"}:
+            for row in series:
+                row.update(prev_value=None, delta=None, pct_change=None)
 
         stats_sql = (
             f"WITH per_period AS ("  # nosec B608
@@ -782,6 +782,9 @@ def compute_time_series_summary(
         "metric_column": m_col,
         "aggregation": op,
         "period_kind": detected_kind,
+        "discarded_numeric_values": sum(r.get(m_col) is None for r in coerced) if op != "count" else 0,
+        "gap_detection_ran": detected_kind in {"year", "fy", "month"} and len(set(sort_ints)) >= 2 and max(sort_ints) - min(sort_ints) <= 200,
+        "comparisons_enabled": detected_kind not in {"mixed", "text"},
         "rows_processed": len(records),
         "periods_count": len(series),
         "summary": {

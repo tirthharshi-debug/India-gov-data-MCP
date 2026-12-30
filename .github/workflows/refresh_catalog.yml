@@ -35,12 +35,36 @@ jobs:
           datagov-sync-catalog --sector-weighted --fresh --finalize --db-path catalog_snapshot.db
 
       - name: Check catalog size and generate checksum
+        env:
+          DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
         run: |
           python - <<'PY'
+          import asyncio
           import sqlite3
           from contextlib import closing
+          from datagov_mcp import catalog, client
+
+          async def verify(db, topic):
+              for entry in catalog._search_cache(db, topic, 10):
+                  if not (entry.ministry.strip() or entry.sector.strip()):
+                      continue
+                  if entry.total_records == 0 or topic not in (entry.title + " " + entry.description).casefold():
+                      continue
+                  try:
+                      page = await client.fetch_resource(entry.resource_id, limit=1)
+                  except client.UpstreamError as exc:
+                      if exc.reason == "resource_unavailable":
+                          continue
+                      raise
+                  if page["records"] and page["records"][0]:
+                      print(f"Verified {topic}: {entry.resource_id}")
+                      return
+              raise SystemExit(f"No readable snapshot candidate for {topic}")
+
           with closing(sqlite3.connect("file:catalog_snapshot.db?mode=ro", uri=True)) as db:
               rows = db.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
+              for topic in ("literacy", "health"):
+                  asyncio.run(verify(db, topic))
           if rows < 500:
               raise SystemExit(f"Rejecting snapshot with {rows} rows (minimum 500)")
           PY

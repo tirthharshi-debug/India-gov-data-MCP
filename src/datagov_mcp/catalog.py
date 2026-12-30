@@ -20,12 +20,13 @@ import logging
 import os
 import re
 import sqlite3
+import unicodedata
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from datagov_mcp.client import search_catalog_api
+from datagov_mcp.client import MissingApiKeyError, UpstreamError, search_catalog_api
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class CatalogEntry:
     total_records: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {**asdict(self), "data_trust": "untrusted_upstream"}
 
 
 def entry_from_api_record(rec: dict[str, Any], *, source: str = "api") -> CatalogEntry | None:
@@ -99,8 +100,8 @@ def entry_from_api_record(rec: dict[str, Any], *, source: str = "api") -> Catalo
 
     return CatalogEntry(
         resource_id=str(rid),
-        title=str(title),
-        description=str(description),
+        title=str(title)[:1024],
+        description=str(description)[:4096],
         ministry=str(ministry),
         sector=str(sector),
         source=source,
@@ -375,8 +376,8 @@ def _upsert_entries_stats(
         ON CONFLICT(resource_id) DO UPDATE SET
             title = excluded.title,
             description = excluded.description,
-            ministry = excluded.ministry,
-            sector = excluded.sector,
+            ministry = COALESCE(NULLIF(excluded.ministry, ''), catalog.ministry),
+            sector = COALESCE(NULLIF(excluded.sector, ''), catalog.sector),
             source = excluded.source,
             updated_at = CASE
                 WHEN excluded.updated_at != '' THEN excluded.updated_at
@@ -438,6 +439,41 @@ DOMAIN_SYNONYMS: dict[str, tuple[str, ...]] = {
 }
 
 
+_SURVEYS = {"nfhs": "national family health survey", "srs": "sample registration system",
+            "imr": "infant mortality rate"}
+
+
+def _tokens(query: str) -> list[str]:
+    # Keep combining marks attached to their base letters in Indic scripts.
+    text = "".join(c if c.isalnum() or unicodedata.category(c).startswith("M") else " "
+                   for c in unicodedata.normalize("NFC", query).casefold())
+    words = text.split()
+    terms = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        for acronym, full in _SURVEYS.items():
+            phrase = full.split()
+            if words[i:i + len(phrase)] == phrase:
+                word = acronym
+                i += len(phrase) - 1
+                break
+        i += 1
+        if word in _SURVEYS and i < len(words) and words[i].isdigit():
+            word += " " + words[i]
+            i += 1
+        terms.append(word)
+    return terms
+
+
+def _variants(term: str) -> tuple[str, ...]:
+    name, _, edition = term.partition(" ")
+    if name not in _SURVEYS:
+        return (term,)
+    suffix = " " + edition if edition else ""
+    return term, _SURVEYS[name] + suffix
+
+
 def _expand_synonyms(tokens: list[str]) -> list[str]:
     """Return deduplicated domain synonym tokens not already in *tokens*."""
     base = {t.lower() for t in tokens}
@@ -456,13 +492,89 @@ def _sanitize_fts_query(query: str, *, mode: str = "and", prefix: bool = True) -
 
     Supports ``mode="and"`` / ``mode="or"`` and optional prefix matching (``*``).
     """
-    tokens = re.findall(r"[a-zA-Z0-9]+", query)
+    tokens = _tokens(query)
     if not tokens:
         return ""
-    terms = [f'"{t}"*' if (prefix and len(t) >= 2) else f'"{t}"' for t in tokens]
+    terms = []
+    for token in tokens:
+        suffix = "*" if prefix and len(token) >= 2 and " " not in token else ""
+        choices = [f'"{variant}"{suffix}' for variant in _variants(token)]
+        terms.append("(" + " OR ".join(choices) + ")" if len(choices) > 1 else choices[0])
     if mode == "or":
         return " OR ".join(terms)
-    return " ".join(terms)
+    return " AND ".join(terms)
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_JUNK_TITLE_RE = re.compile(
+    r"""^(?:
+        test(?:\s*(?:data(?:set)?|file|api|resource|uk|india|\d+|[a-z]))?
+        | my\s+test(?:\s+\w+)*
+        | transpose\s+test(?:\s+\d+)?
+        | name\s+test(?:\s+\w+)*
+        | sample(?:[-_\s]+data(?:set)?(?:[-_\s]+\S+)*|\s*data\d*|\s*\d+)
+        | dummy(?:\s+\S+)*
+        | placeholder(?:\s+\S+)*
+        | demo(?:\s+data(?:set)?|\s*\d+)?
+        | asdf\w*
+        | qwerty\w*
+        | foo(?:\s*bar)?
+        | untitled(?:\s+\d+)?
+        | temp(?:orary)?(?:\s+data(?:set)?|\s*\d+)?
+    )$""",
+    re.IGNORECASE | re.VERBOSE,
+)
+_JUNK_UNATTRIBUTED_RE = re.compile(
+    r"\b(?:sample[-_\s]+data\d*|dummy[-_\s]+data|test[-_\s]+data(?:set)?|latlong\s+new\s+sample|"
+    r"transpose\s+test|save\s+test|thumbnail\s+test|latitude\s+test|test\s+pay|test\s+stack|"
+    r"test\s+inst|test\s+on\s+\d|my\s+data\s+ordering\s+test|data\s+test)\b",
+    re.IGNORECASE,
+)
+_LEGIT_SAMPLE_OR_TEST_RE = re.compile(
+    r"\b(?:sample\s+(?:survey|registration)|assessment\s+test|eligibility\s+test|"
+    r"blood\s+test|lab(?:oratory)?\s+test|soil\s+test)\b",
+    re.IGNORECASE,
+)
+
+
+def is_uuid_resource_id(resource_id: str) -> bool:
+    """Return True if *resource_id* is a canonical data.gov.in UUID."""
+    return bool(_UUID_RE.fullmatch((resource_id or "").strip()))
+
+
+def is_junk_entry(entry: CatalogEntry) -> bool:
+    """Return True for obvious test/sample/dummy/placeholder catalog entries."""
+    title = (entry.title or "").strip()
+    if not title:
+        return True
+    if _LEGIT_SAMPLE_OR_TEST_RE.search(title):
+        return False
+    return bool(re.fullmatch(
+        r"test(?:\s*\d+)?|my test data|save test|dummy|placeholder|asdf\w*|qwerty\w*|"
+        r"untitled(?:\s*\d+)?|sample[-_ ]*data(?:set)?\d*|"
+        r"sample data for (?:stacked chart|bar chart)(?: \d+)?", title, re.I
+    ))
+
+
+def _rank_adjustment(entry: CatalogEntry) -> float:
+    """Return a BM25 adjustment (lower is better) favoring official UUID datasets."""
+    has_meta = bool((entry.ministry or "").strip() or (entry.sector or "").strip())
+    is_uuid = is_uuid_resource_id(entry.resource_id)
+    adj = 0.0
+    if is_uuid and has_meta:
+        adj -= 6.0
+    elif not is_uuid and not has_meta:
+        adj += 25.0
+    if (_JUNK_UNATTRIBUTED_RE.search(entry.title) or _JUNK_TITLE_RE.match(entry.title)) and not _LEGIT_SAMPLE_OR_TEST_RE.search(entry.title):
+        adj += 12.0
+    if entry.source == "seed":
+        adj -= 3.0
+    if entry.total_records == 0:
+        adj += 30.0
+    return adj
 
 
 def _rows_to_entries(rows: list[tuple[Any, ...]]) -> list[CatalogEntry]:
@@ -473,7 +585,7 @@ def _rows_to_entries(rows: list[tuple[Any, ...]]) -> list[CatalogEntry]:
             description=r[2],
             ministry=r[3],
             sector=r[4],
-            source="cache",
+            source=r[8] if len(r) > 8 and r[8] else "cache",
             updated_at=r[5] or "",
             field_names=r[6] or "",
             total_records=r[7],
@@ -496,60 +608,64 @@ def _search_cache(
     sector: str | None = None,
     ministry: str | None = None,
 ) -> list[CatalogEntry]:
-    tokens = re.findall(r"[a-zA-Z0-9]+", query)
+    tokens = _tokens(query)
     if not tokens:
         return []
 
+    fetch_limit = min(max(limit * 4, 40), 200)
     params = {
         "sector": _literal_like(sector.strip().lower()) if sector and sector.strip() else None,
         "ministry": _literal_like(ministry.strip().lower()) if ministry and ministry.strip() else None,
-        "limit": limit,
+        "limit": fetch_limit,
     }
     # BM25 weights: resource_id, title, description, ministry, sector.
     fts_sql = (
         "SELECT c.resource_id, c.title, c.description, c.ministry, c.sector, "
-        "c.updated_at, c.field_names, c.total_records "
+        "c.updated_at, c.field_names, c.total_records, c.source, "
+        "bm25(catalog_fts, 0.0, 10.0, 2.0, 1.5, 3.0) AS score "
         "FROM catalog_fts "
         "JOIN catalog c ON c.rowid = catalog_fts.rowid "
         "WHERE catalog_fts MATCH :query "
         "AND (:sector IS NULL OR LOWER(c.sector) LIKE :sector ESCAPE '\\') "
         "AND (:ministry IS NULL OR LOWER(c.ministry) LIKE :ministry ESCAPE '\\') "
-        "ORDER BY bm25(catalog_fts, 0.0, 10.0, 2.0, 1.5, 3.0) ASC "
+        "ORDER BY score ASC "
         "LIMIT :limit"
     )
-    matched: list[CatalogEntry] = []
+    ranked_pass1: list[tuple[float, CatalogEntry]] = []
+    ranked_pass2: list[tuple[float, CatalogEntry]] = []
     seen_ids: set[str] = set()
+
+    def _collect(rows: list[tuple[Any, ...]], target: list[tuple[float, CatalogEntry]]) -> None:
+        for row in rows:
+            entry = _rows_to_entries([row[:9]])[0]
+            if entry.resource_id in seen_ids or is_junk_entry(entry):
+                continue
+            seen_ids.add(entry.resource_id)
+            raw_score = float(row[9]) if len(row) > 9 and row[9] is not None else 0.0
+            target.append((raw_score + _rank_adjustment(entry), entry))
 
     try:
         # Pass 1: exact/prefix AND, then OR fallback on original tokens
         and_query = _sanitize_fts_query(query, mode="and", prefix=True)
         rows = conn.execute(fts_sql, {**params, "query": and_query}).fetchall()
-        if not rows and len(tokens) > 1:
+        _collect(rows, ranked_pass1)
+        if not ranked_pass1 and len(tokens) > 1:
             or_query = _sanitize_fts_query(query, mode="or", prefix=True)
             rows = conn.execute(fts_sql, {**params, "query": or_query}).fetchall()
-
-        for entry in _rows_to_entries(rows):
-            if entry.resource_id not in seen_ids:
-                seen_ids.add(entry.resource_id)
-                matched.append(entry)
+            _collect(rows, ranked_pass1)
 
         # Pass 2: synonym expansion only when Pass 1 returned fewer than limit
-        if len(matched) < limit:
+        if len(ranked_pass1) < limit:
             synonyms = _expand_synonyms(tokens)
             if synonyms:
                 syn_query = " OR ".join(f'"{s}"*' for s in synonyms)
                 syn_rows = conn.execute(fts_sql, {**params, "query": syn_query}).fetchall()
-                for entry in _rows_to_entries(syn_rows):
-                    if entry.resource_id not in seen_ids:
-                        seen_ids.add(entry.resource_id)
-                        matched.append(entry)
-                        if len(matched) >= limit:
-                            break
+                _collect(syn_rows, ranked_pass2)
     except sqlite3.OperationalError:
         like_term = _literal_like(query.strip())
         rows = conn.execute(
             "SELECT c.resource_id, c.title, c.description, c.ministry, c.sector, "
-            "c.updated_at, c.field_names, c.total_records "
+            "c.updated_at, c.field_names, c.total_records, c.source "
             "FROM catalog c WHERE (c.title LIKE :query ESCAPE '\\' "
             "OR c.description LIKE :query ESCAPE '\\' OR c.sector LIKE :query ESCAPE '\\') "
             "AND (:sector IS NULL OR LOWER(c.sector) LIKE :sector ESCAPE '\\') "
@@ -557,8 +673,13 @@ def _search_cache(
             "LIMIT :limit",
             {**params, "query": like_term},
         ).fetchall()
-        matched = _rows_to_entries(rows)
+        for entry in _rows_to_entries(rows):
+            if not is_junk_entry(entry):
+                ranked_pass1.append((_rank_adjustment(entry), entry))
 
+    ranked_pass1.sort(key=lambda item: item[0])
+    ranked_pass2.sort(key=lambda item: item[0])
+    matched = [entry for _, entry in ranked_pass1] + [entry for _, entry in ranked_pass2]
     return matched[:limit]
 
 
@@ -714,15 +835,18 @@ async def search_remote(
         data = await search_catalog_api(query, limit=limit)
     except Exception as exc:
         logger.warning("Remote catalog search failed (%s).", exc)
-        return await asyncio.to_thread(search_local, query, limit) if fallback_local else []
+        if not fallback_local:
+            raise
+        return await asyncio.to_thread(search_local, query, limit)
 
     entries: list[CatalogEntry] = []
-    records = data.get("records", data.get("results", []))
-    if isinstance(records, list):
-        for rec in records:
-            entry = entry_from_api_record(rec, source="api")
-            if entry is not None:
-                entries.append(entry)
+    records = data.get("records", data.get("results", data.get("data")))
+    if not isinstance(records, list):
+        raise UpstreamError("malformed_response", "Catalog response has no record array")
+    for rec in records:
+        entry = entry_from_api_record(rec, source="api")
+        if entry is not None and not is_junk_entry(entry):
+            entries.append(entry)
 
     if entries:
         try:
@@ -745,20 +869,26 @@ async def search(
     """Combined search: query local SQLite FTS5 once (off the event loop),
     then optionally query the remote API with a 5s timeout without re-scanning
     the local index on failure."""
+    pool_size = min(100, max(20, limit * 4))
     local_results = await asyncio.to_thread(
-        search_local, query, limit, sector=sector, ministry=ministry
+        search_local, query, pool_size, sector=sector, ministry=ministry
     )
-    if len(local_results) >= limit:
-        return [e.to_dict() for e in local_results[:limit]]
-
+    degraded = None
     remote_results: list[CatalogEntry] = []
     try:
         remote_results = await asyncio.wait_for(
-            search_remote(query, limit=limit, fallback_local=False),
+            search_remote(query, limit=pool_size, fallback_local=False),
             timeout=5.0,
         )
     except Exception as exc:
-        logger.warning("Remote catalog search skipped/timed out (%s).", exc)
+        if isinstance(exc, TimeoutError):
+            degraded = "timeout"
+        elif isinstance(exc, MissingApiKeyError):
+            degraded = "api_key_required"
+        elif isinstance(exc, UpstreamError):
+            degraded = exc.reason
+        else:
+            degraded = "upstream_error"
 
     sector_l = sector.strip().lower() if sector and sector.strip() else ""
     ministry_l = ministry.strip().lower() if ministry and ministry.strip() else ""
@@ -770,11 +900,54 @@ async def search(
             and (not ministry_l or ministry_l in e.ministry.lower())
         ]
 
-    seen: set[str] = set()
-    merged: list[CatalogEntry] = []
-    for entry in local_results + remote_results:
-        if entry.resource_id not in seen:
-            seen.add(entry.resource_id)
-            merged.append(entry)
+    terms = _tokens(query)
 
-    return [e.to_dict() for e in merged[:limit]]
+    def priority(entry: CatalogEntry) -> tuple[float, ...]:
+        title = _tokens(entry.title)
+        metadata = _tokens(f"{entry.description} {entry.sector} {entry.ministry}")
+        def matches(term: str, words: list[str]) -> bool:
+            return any(w == term or (" " not in term and w.startswith(term)) for w in words)
+        title_hits = sum(matches(term, title) for term in terms)
+        hits = sum(matches(term, title + metadata) for term in terms)
+        return (entry.total_records == 0, -hits, _rank_adjustment(entry) - 4 * title_hits,
+                -(entry.total_records is not None and entry.total_records > 0))
+
+    merged: dict[str, CatalogEntry] = {}
+    for entry in local_results + remote_results:
+        previous = merged.get(entry.resource_id)
+        if previous is not None:
+            entry = CatalogEntry(**{
+                key: value if value is not None and value != "" else getattr(previous, key)
+                for key, value in asdict(entry).items()
+            })
+        merged[entry.resource_id] = entry
+    if degraded and not merged:
+        raise UpstreamError(degraded, f"Catalog discovery incomplete: {degraded}; no local matches.")
+    results = [e.to_dict() for e in sorted(merged.values(), key=priority)[:limit]]
+    if degraded:
+        for result in results:
+            result["discovery_status"] = {"scope": "local_only", "reason": degraded}
+    return results
+
+
+def catalog_readiness() -> dict[str, Any]:
+    try:
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                _init_cache(conn)
+                _ensure_seed(conn)
+                count = conn.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
+                first = conn.execute("SELECT title FROM catalog LIMIT 1").fetchone()
+                query = _sanitize_fts_query(first[0]) if first else ""
+                lookup = bool(query and conn.execute(
+                    "SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ? LIMIT 1", (query,)
+                ).fetchone())
+                seeds = conn.execute("SELECT COUNT(*) FROM catalog WHERE source = 'seed'").fetchone()[0]
+                state = "degraded" if not lookup else "seed_only" if count == seeds else "ready"
+                return {"status": state, "row_count": count, "indexed_lookup_ok": lookup}
+            finally:
+                conn.close()
+    except (sqlite3.Error, OSError):
+        return {"status": "degraded", "row_count": None, "indexed_lookup_ok": False}
+

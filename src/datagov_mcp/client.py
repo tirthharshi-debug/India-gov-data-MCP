@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import math
 import os
@@ -51,7 +52,12 @@ _CREDENTIAL_HEADER_RE = re.compile(
     r"""[^"'\r\n,}\]]+""",
     re.IGNORECASE,
 )
+MAX_PAGE_BYTES = 2 * 1024 * 1024
+MAX_FETCH_BYTES = 8 * 1024 * 1024
+MAX_OUTPUT_BYTES = 500_000
+SIZE_HINT = "Request fewer fields upstream or a smaller row limit; paginate with offset."
 DEFAULT_HEADERS = {
+    "Accept-Encoding": "identity",
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -183,13 +189,25 @@ def _parse_retry_after(header_value: str | None, fallback: float) -> float:
     return min(max(delay, 0.0), MAX_RETRY_AFTER)
 
 
-def _parse_total(data: dict[str, Any], fallback: int) -> int:
-    """Safely extract integer ``total`` or ``count`` from an API payload."""
-    raw = data.get("total", data.get("count", fallback))
-    try:
+class UpstreamError(RuntimeError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _http_reason(status: int) -> str:
+    return {401: "auth_error", 403: "auth_error", 404: "resource_unavailable",
+            410: "resource_unavailable", 429: "rate_limited", 408: "timeout",
+            504: "timeout"}.get(status, "upstream_error")
+
+
+def _parse_total(data: dict[str, Any]) -> int | None:
+    raw = data.get("total")
+    if type(raw) is int:
+        return raw if raw >= 0 else None
+    if isinstance(raw, str) and raw.strip().isascii() and raw.strip().isdigit() and len(raw.strip()) <= 20:
         return int(raw)
-    except (TypeError, ValueError, OverflowError):
-        return fallback
+    return None
 
 
 async def _request_with_retry(
@@ -201,30 +219,53 @@ async def _request_with_retry(
 ) -> dict[str, Any]:
     """Issue a GET request with safe retries, redacting secrets in errors/logs."""
     last_message = "unknown error"
+    reason = "upstream_error"
     total_attempts = retries + 1
     for attempt in range(1, total_attempts + 1):
         try:
-            resp = await client.get(path, params=params)
-            resp.raise_for_status()
-            try:
-                payload = resp.json()
-            except ValueError:
-                content_type = resp.headers.get("content-type", "unknown")
-                raise RuntimeError(
-                    f"Non-JSON response from {path} (HTTP {resp.status_code}, "
-                    f"content-type={content_type!r})"
-                ) from None
+            async with client.stream("GET", path, params=params) as resp:
+                resp.raise_for_status()
+                if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise UpstreamError("size_limit", SIZE_HINT)
+                body = bytearray()
+                remaining = getattr(client, "_datagov_remaining", MAX_FETCH_BYTES)
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    remaining = getattr(client, "_datagov_remaining", remaining) - len(chunk)
+                    if remaining < 0 or len(body) + len(chunk) > MAX_PAGE_BYTES:
+                        raise UpstreamError("size_limit", SIZE_HINT)
+                    client._datagov_remaining = remaining
+                    body.extend(chunk)
+                try:
+                    payload = json.loads(body)
+                except (ValueError, UnicodeError):
+                    raise UpstreamError("malformed_response", f"Non-JSON response from {path}") from None
             if not isinstance(payload, dict):
-                raise RuntimeError(
+                raise UpstreamError("malformed_response",
                     f"Unexpected JSON payload type ({type(payload).__name__}) from {path}"
                 )
+            status_text = str(payload.get("status", "ok")).strip().lower()
+            code = str(payload.get("status_code", payload.get("code", status_text)))
+            error_code = int(code) if re.fullmatch(r"[45][0-9]{2}", code) else None
+            if error_code or payload.get("error") or status_text not in {"ok", "success", "true", "200"}:
+                reason = _http_reason(error_code) if error_code else "upstream_error"
+                detail = str(payload.get("message", "")) + " " + str(payload.get("error", ""))
+                if reason == "upstream_error" and re.search(r"invalid api.?key|unauthori[sz]ed|access denied", detail, re.I):
+                    reason = "auth_error"
+                raise UpstreamError(reason, f"Upstream rejected the request ({reason})")
+            if path.startswith("/resource/"):
+                rows = payload.get("records")
+                if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                    raise UpstreamError("malformed_response", "Invalid records array")
             return payload
+        except UpstreamError:
+            raise
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
+            reason = _http_reason(status)
             last_message = _format_exception(exc)
             if status in _NON_RETRYABLE_STATUS:
                 logger.error("Non-retryable HTTP %d on %s: %s", status, path, last_message)
-                raise RuntimeError(
+                raise UpstreamError(reason,
                     f"Request to {path} failed with HTTP {status}: {last_message}"
                 ) from None
             if attempt < total_attempts:
@@ -250,6 +291,7 @@ async def _request_with_retry(
                     "Request %s failed after %d attempts: %s", path, total_attempts, last_message
                 )
         except (httpx.TransportError, httpx.TimeoutException, RuntimeError) as exc:
+            reason = "timeout" if isinstance(exc, httpx.TimeoutException) else "upstream_error"
             last_message = _format_exception(exc)
             if attempt < total_attempts:
                 wait = BACKOFF_FACTOR ** attempt
@@ -266,7 +308,7 @@ async def _request_with_retry(
                 logger.error(
                     "Request %s failed after %d attempts: %s", path, total_attempts, last_message
                 )
-    raise RuntimeError(f"Request to {path} failed after {total_attempts} attempts: {last_message}") from None
+    raise UpstreamError(reason, f"Request to {path} failed after {total_attempts} attempts: {last_message}") from None
 
 
 # ------------------------------------------------------------------
@@ -306,11 +348,15 @@ class FetchResult:
     """Coverage is relative to the remaining dataset, including rows beyond the cap."""
 
     records: list[dict[str, Any]]
-    total: int
+    total: int | None
     requested: int
     offset: int = 0
     failed_pages: int = 0
     deadline_reached: bool = False
+
+    failure_reason: str | None = None
+    end_confirmed: bool = False
+    declared_keys: tuple[str, ...] = ()
 
     def __iter__(self):
         # Keep existing two-value unpacking for callers that only need rows and total.
@@ -319,13 +365,16 @@ class FetchResult:
 
     @property
     def completeness(self) -> dict[str, Any]:
-        remaining = max(0, self.total - self.offset)
-        incomplete = self.deadline_reached or self.failed_pages > 0 or len(self.records) < remaining
+        remaining = max(0, self.total - self.offset) if self.total is not None else None
+        incomplete = self.deadline_reached or self.failed_pages > 0 or (
+            not self.end_confirmed if remaining is None else len(self.records) < remaining
+        )
         return {
             "complete": not incomplete,
             "requested_rows": self.requested,
             "received_rows": len(self.records),
-            "total_available": None if incomplete and not self.total else self.total,
+            "total_available": self.total,
+            **({"reason": self.failure_reason} if self.failure_reason else {}),
             "failed_page_count": self.failed_pages,
             "truncated": incomplete,
             "deadline_reached": self.deadline_reached,
@@ -364,14 +413,16 @@ async def fetch_all_records(
 
     # Keep each concurrent range disjoint. Short replies advance only by the
     # number received, including on later pages, so they leave no holes.
+    declared_keys: tuple[str, ...] = ()
     pages: dict[int, list[dict[str, Any]]] = {}
-    total = 0
+    total = None
+    failure_reason = None
     failures = 0
     budget = asyncio.timeout(PAGINATION_TIMEOUT)
 
     async with _build_client() as client:
         async def _fill_range(start: int, stop: int) -> None:
-            nonlocal failures
+            nonlocal failures, failure_reason
             offset = start
             while offset < stop:
                 try:
@@ -380,6 +431,7 @@ async def fetch_all_records(
                     failures += 1
                     raise
                 except Exception as exc:
+                    failure_reason = getattr(exc, "reason", "upstream_error")
                     failures += 1
                     logger.warning(
                         "Partial pagination failure on %s offset=%d: %s",
@@ -400,13 +452,37 @@ async def fetch_all_records(
                     data = await _request_with_retry(client, path, _build_params(offset, first_limit))
                 except (RuntimeError, httpx.HTTPError, TimeoutError) as exc:
                     logger.warning("First page failed for %s: %s", path, _format_exception(exc))
-                    return FetchResult([], 0, max_rows, offset, failed_pages=1)
+                    return FetchResult([], None, max_rows, offset, failed_pages=1,
+                                       failure_reason=getattr(exc, "reason", "upstream_error"))
+                fields = data.get("field", [])
+                declared_keys = tuple(str(f.get("id") or f.get("name")) for f in fields
+                                      if isinstance(f, dict) and (f.get("id") or f.get("name")))
                 first = data.get("records")
-                total = max(0, _parse_total(data, 0))
+                total = _parse_total(data)
                 if not isinstance(first, list) or not first:
-                    failed = not isinstance(first, list) or total > offset
-                    return FetchResult([], total, max_rows, offset, failed_pages=int(failed))
+                    failed = not isinstance(first, list) or (total is not None and total > offset)
+                    return FetchResult([], total, max_rows, offset, failed_pages=int(failed),
+                                       end_confirmed=not failed,
+                                       failure_reason="malformed_response" if failed else None)
                 pages[offset] = first[:first_limit]
+                if total is None:
+                    cursor = offset + len(pages[offset])
+                    while cursor < offset + max_rows:
+                        size = min(PAGE_SIZE, offset + max_rows - cursor)
+                        try:
+                            following = await _request_with_retry(client, path, _build_params(cursor, size))
+                        except RuntimeError as exc:
+                            failures += 1
+                            failure_reason = getattr(exc, "reason", "upstream_error")
+                            break
+                        rows = following["records"][:size]
+                        if not rows:
+                            return FetchResult([r for chunk in pages.values() for r in chunk],
+                                               None, max_rows, offset, end_confirmed=True, declared_keys=declared_keys)
+                        pages[cursor] = rows
+                        cursor += len(rows)
+                    return FetchResult([r for chunk in pages.values() for r in chunk], None,
+                                       max_rows, offset, failures, failure_reason=failure_reason, declared_keys=declared_keys)
                 total = max(total, offset + len(pages[offset]))
                 target = min(total, offset + max_rows)
                 # Schedule only a bounded batch, even for very large totals.
@@ -429,7 +505,8 @@ async def fetch_all_records(
         if contiguous_only and start != offset + len(records):
             break
         records.extend(pages[start])
-    return FetchResult(records, total, max_rows, offset, failures, budget.expired())
+    return FetchResult(records, total, max_rows, offset, failures, budget.expired(),
+                       "timeout" if budget.expired() else failure_reason, declared_keys=declared_keys)
 
 
 async def search_catalog_api(

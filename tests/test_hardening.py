@@ -156,7 +156,7 @@ def test_export_root_and_csv_text(monkeypatch, tmp_path):
             analytics.export_records(rows, unc)
     monkeypatch.delenv("DATA_GOV_EXPORT_DIR")
     monkeypatch.chdir(tmp_path)
-    assert analytics._validate_export_path("test.csv", "csv") == tmp_path / "test.csv"
+    assert analytics._validate_export_path("test.csv", "csv") == tmp_path / "exports" / "test.csv"
 
 
 @pytest.mark.parametrize("where", ["parent", "file", "sidecar"])

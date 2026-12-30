@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import math
 from datetime import datetime
 from typing import Any
 
@@ -57,7 +58,7 @@ def build_column_mapping(
     orig_to_norm: dict[str, str] = {}
     collisions: list[dict[str, str]] = []
 
-    for raw in raw_keys:
+    for raw in sorted(set(raw_keys)):
         base = to_snake_case(raw) or "col"
         candidate = base
         suffix = 2
@@ -92,12 +93,13 @@ def normalize_record_keys(
 
 def normalize_records_keys(
     records: list[dict[str, Any]],
+    declared_keys: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, str]]]:
     """Normalize keys consistently across *records* using the union of all keys.
 
     Returns ``(normalized_records, orig_to_norm_map, collisions)``.
     """
-    all_keys = list(dict.fromkeys(k for r in records for k in r.keys()))
+    all_keys = list(dict.fromkeys([*declared_keys, *(k for r in records for k in r.keys())]))
     key_map, collisions = build_column_mapping(all_keys)
     normalized = [{key_map[k]: v for k, v in r.items()} for r in records]
     return normalized, key_map, collisions
@@ -192,8 +194,8 @@ _STATE_VARIANTS: dict[str, str] = {
     "an": "Andaman and Nicobar Islands",
     "ch": "Chandigarh",
     "dl": "Delhi",
-    "dn": "Dadra and Nagar Haveli and Daman and Diu",
-    "dd": "Dadra and Nagar Haveli and Daman and Diu",
+    "dn": "Dadra and Nagar Haveli",
+    "dd": "Daman and Diu",
     "la": "Ladakh",
     "ld": "Lakshadweep",
     "py": "Puducherry",
@@ -222,11 +224,11 @@ _STATE_VARIANTS: dict[str, str] = {
     "andaman & nicobar islands": "Andaman and Nicobar Islands",
     "andaman & nicobar": "Andaman and Nicobar Islands",
     "andaman and nicobar": "Andaman and Nicobar Islands",
-    "d&n haveli": "Dadra and Nagar Haveli and Daman and Diu",
-    "dadra & nagar haveli": "Dadra and Nagar Haveli and Daman and Diu",
-    "dadra and nagar haveli": "Dadra and Nagar Haveli and Daman and Diu",
-    "daman & diu": "Dadra and Nagar Haveli and Daman and Diu",
-    "daman and diu": "Dadra and Nagar Haveli and Daman and Diu",
+    "d&n haveli": "Dadra and Nagar Haveli",
+    "dadra & nagar haveli": "Dadra and Nagar Haveli",
+    "dadra and nagar haveli": "Dadra and Nagar Haveli",
+    "daman & diu": "Daman and Diu",
+    "daman and diu": "Daman and Diu",
     "dadra & nagar haveli and daman & diu": "Dadra and Nagar Haveli and Daman and Diu",
     "chhattishgarh": "Chhattisgarh",
     "chattisgarh": "Chhattisgarh",
@@ -392,6 +394,17 @@ def iso_timestamp_date(value: str) -> str | None:
         return None
 
 
+def parse_numeric(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    cleaned = re.sub(r"(?i)(?:rs\.?|inr|[₹$€£,\s])", "", str(value)).rstrip("%")
+    try:
+        number = float(cleaned)
+        return number if math.isfinite(number) else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def infer_column_type(values: list[Any], col_name: str = "") -> str:
     """Heuristically classify a column as ``numeric``, ``date``, ``state``,
     ``district``, or ``text`` by sampling its values.
@@ -407,16 +420,7 @@ def infer_column_type(values: list[Any], col_name: str = "") -> str:
     if not non_null:
         return "text"
 
-    # Numeric check
-    num_count = 0
-    for v in non_null:
-        cleaned = v.replace(",", "").replace(" ", "")
-        try:
-            float(cleaned)
-            num_count += 1
-        except ValueError:
-            pass
-    if num_count / len(non_null) >= 0.8:
+    if sum(parse_numeric(v) is not None for v in values) / len(non_null) >= 0.8:
         return "numeric"
 
     # Date check
@@ -466,8 +470,10 @@ def normalize_geo_in_records(
 
     for rec in records:
         if state_col and state_col in rec and rec[state_col]:
+            rec.setdefault(state_col + "_original", rec[state_col])
             rec[state_col] = normalize_state(str(rec[state_col]))
         if district_col and district_col in rec and rec[district_col]:
+            rec.setdefault(district_col + "_original", rec[district_col])
             rec[district_col] = normalize_district(str(rec[district_col]))
 
     return records
@@ -537,13 +543,13 @@ def match_filter_values(
     }
 
 
-def resolve_unambiguous_filter(values: list[Any], search_term: str) -> str | None:
+def resolve_unambiguous_filter(values: list[Any], search_term: str, *, exhaustive: bool = False) -> str | None:
     """Resolve *search_term* to a single unambiguous value from *values*, or None.
 
     Checks in order:
     1. Exact match
     2. Single case-insensitive exact match
-    3. Single case-insensitive substring match
+    3. Single case-insensitive substring match only for an exhaustive scan
     """
     unique = sorted({str(v).strip() for v in values if v is not None and str(v).strip()})
     term = search_term.strip()
@@ -559,7 +565,7 @@ def resolve_unambiguous_filter(values: list[Any], search_term: str) -> str | Non
         return ci_exact[0]
 
     sub_matches = [v for v in unique if term_lower in v.lower()]
-    if len(sub_matches) == 1:
+    if exhaustive and len(sub_matches) == 1:
         return sub_matches[0]
 
     return None

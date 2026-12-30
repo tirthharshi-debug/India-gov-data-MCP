@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 _REPO_URL = "https://github.com/tirthharshi-debug/India-gov-data-MCP"
 _CORS_ALLOW_METHODS = "GET, POST, DELETE, OPTIONS"
-_CORS_ALLOW_HEADERS = "Content-Type, Authorization, X-API-Key, X-Data-Gov-Api-Key, Mcp-Session-Id"
+_CORS_ALLOW_HEADERS = "Content-Type, Authorization, X-API-Key, X-Data-Gov-Api-Key, Mcp-Session-Id, MCP-Protocol-Version"
 _CORS_EXPOSE_HEADERS = "Mcp-Session-Id"
 
 
@@ -67,30 +67,37 @@ def _env_list(name: str, default: str = "") -> list[str]:
     return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
 
 
+class _HeaderTooLong(ValueError):
+    pass
+
+
 def _extract_api_key(headers: Iterable[tuple[bytes, bytes]]) -> str:
     """Extract a ``data.gov.in`` API key from raw ASGI headers."""
-    header_map: dict[str, str] = {}
+    credentials: set[str] = set()
     for raw_name, raw_value in headers:
         name = raw_name.decode("latin-1").lower()
         if name not in {"authorization", "x-data-gov-api-key", "x-api-key"}:
             continue
         prefix = 7 if name == "authorization" and raw_value[:7].lower() == b"bearer " else 0
         if len(raw_value) > MAX_API_KEY_LENGTH + prefix:
-            raise ValueError("API key header too long")
-        header_map.setdefault(name, raw_value.decode("latin-1").strip())
-
-    auth = header_map.get("authorization", "")
-    if auth.lower().startswith("bearer "):
-        token = auth[7:].strip()
+            raise _HeaderTooLong("API key header too long")
+        token = raw_value.decode("latin-1").strip()
+        if name == "authorization":
+            if not (token.lower().startswith("bearer ") or token.lower() == "bearer"):
+                if token.lower().startswith("bearer"):
+                    raise ValueError("Malformed bearer token")
+                continue
+            while token.lower().startswith("bearer "):
+                token = token[7:].strip()
+            if token.lower() == "bearer":
+                token = ""
         if token:
-            return token
-
-    for header in ("x-data-gov-api-key", "x-api-key"):
-        val = header_map.get(header, "")
-        if val:
-            return val
-
-    return ""
+            if not token.isascii() or not token.isprintable() or any(c.isspace() or c == "," for c in token):
+                raise ValueError("Invalid credential")
+            credentials.add(token)
+    if len(credentials) > 1:
+        raise ValueError("Conflicting credentials")
+    return next(iter(credentials), "")
 
 
 def _extract_client_ip(scope: Scope) -> str:
@@ -222,8 +229,11 @@ class HttpGatewayMiddleware:
 
         try:
             api_key = _extract_api_key(headers.raw)
-        except ValueError:
+        except _HeaderTooLong:
             await reject(431, "api_key_too_long")
+            return
+        except ValueError:
+            await reject(400, "invalid_credentials")
             return
         lengths = headers.getlist("content-length")
         if lengths:
@@ -300,6 +310,12 @@ async def health(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "service": "india-gov-data-mcp"})
 
 
+async def readiness(_request: Request) -> JSONResponse:
+    from datagov_mcp.catalog import catalog_readiness
+    result = await asyncio.to_thread(catalog_readiness)
+    return JSONResponse(result, status_code=200 if result["status"] == "ready" else 503)
+
+
 async def index(_request: Request) -> JSONResponse:
     """Root endpoint pointing clients to the MCP endpoint and repository."""
     return JSONResponse(
@@ -332,6 +348,7 @@ def create_app(
         stateless_http=True,
         **options,
     )
+    mcp_app.add_route("/ready", readiness, methods=["GET"])
     mcp_app.add_route("/health", health, methods=["GET"])
     mcp_app.add_route("/", index, methods=["GET"])
 

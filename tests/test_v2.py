@@ -56,7 +56,8 @@ class TestFilterValueDiscovery:
 
     def test_resolve_unambiguous_filter(self) -> None:
         values = [r["district"] for r in SAMPLE_MANDI_ROWS]
-        assert resolve_unambiguous_filter(values, "Kozhikode") == "Kozhikode(Calicut)"
+        assert resolve_unambiguous_filter(values, "Kozhikode") is None
+        assert resolve_unambiguous_filter(values, "Kozhikode", exhaustive=True) == "Kozhikode(Calicut)"
         assert resolve_unambiguous_filter(values, "rajkot") == "Rajkot"
         assert resolve_unambiguous_filter(values, "NonExistent") is None
 
@@ -103,11 +104,9 @@ class TestFilterValueDiscovery:
                 max_rows=50,
             )
 
-        assert res["rows_returned"] == 1
-        assert res["resolved_filters"] == {
-            "commodity": {"original": "Gram", "resolved": "Bengal Gram(Gram)(Whole)"}
-        }
-        assert len(calls) == 3
+        assert res["rows_returned"] == 0
+        assert res["available_filter_values"]["commodity"]
+        assert len(calls) == 2
 
     async def test_aggregate_dataset_smart_filter_fallback(self) -> None:
         async def fake_fetch_all(
@@ -134,10 +133,8 @@ class TestFilterValueDiscovery:
                 filters={"district": "Kozhikode"},
             )
 
-        assert res["rows_aggregated"] == 1
-        assert res["results"][0]["state"] == "Kerala"
-        assert res["results"][0]["result"] == 3100.0
-        assert "resolved_filters" in res
+        assert res["rows_aggregated"] == 0
+        assert res["available_filter_values"]["district"]
 
 
 # ---------------------------------------------------------------------------
