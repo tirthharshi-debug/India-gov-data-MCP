@@ -10,6 +10,7 @@ import sqlite3
 import unicodedata
 import threading
 from dataclasses import asdict, dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,9 @@ def entry_from_api_record(rec: dict[str, Any], *, source: str = "api") -> Catalo
         rec.get("updated_date")
         or rec.get("updated_at")
         or rec.get("modified")
+        or rec.get("created_date")
+        or rec.get("created_at")
+        or rec.get("created")
         or ""
     )
 
@@ -546,8 +550,233 @@ def is_junk_entry(entry: CatalogEntry) -> bool:
     ))
 
 
-def _rank_adjustment(entry: CatalogEntry) -> float:
-    """Return a BM25 adjustment (lower is better) favoring official UUID datasets."""
+_YEAR_RANGE_RE = re.compile(
+    r"\b(?:from\s+|between\s+)?(199\d|20[0-3]\d)\s*(?:-|–|—|\bto\b|\band\b|\bthrough\b|\bthru\b)\s*(199\d|20[0-3]\d|\d{2})\b",
+    re.IGNORECASE,
+)
+_EXACT_YEAR_RE = re.compile(r"(?<!\d)(199\d|20[0-3]\d)(?!\d)")
+_STRICT_YEAR_RE = re.compile(r"\b(?:only|exact(?:ly)?|strictly)\s+(?:in\s+|for\s+|from\s+)?(199\d|20[0-3]\d)\b", re.IGNORECASE)
+_LATEST_MODE_RE = re.compile(
+    r"\b(?:till\s+now|until\s+now|up\s+to\s+now|to\s+date|most\s+recent|latest|newest|recent|current(?:ly)?|today)\b",
+    re.IGNORECASE,
+)
+_TEMPORAL_STRIP_RE = re.compile(
+    r"\b(?:till\s+now|until\s+now|up\s+to\s+now|to\s+date|most\s+recent|latest|newest|recent|only|exact(?:ly)?|strictly)\b",
+    re.IGNORECASE,
+)
+_STALE_AGE_YEARS = 3
+
+
+def _current_year() -> int:
+    return date.today().year
+
+
+def _expand_short_year(start_year: int, raw_end: str) -> int | None:
+    if len(raw_end) == 4:
+        end = int(raw_end)
+        return end if end >= start_year else None
+    if len(raw_end) == 2:
+        century = (start_year // 100) * 100
+        end = century + int(raw_end)
+        if end < start_year:
+            end += 100
+        if end - start_year <= 10:
+            return end
+    return None
+
+
+def _extract_years(text: str) -> set[int]:
+    """Extract covered calendar years from text, expanding ranges like 2019-2022 or 2023-24."""
+    years: set[int] = set()
+    if not text:
+        return years
+    for m in _YEAR_RANGE_RE.finditer(text):
+        start = int(m.group(1))
+        end = _expand_short_year(start, m.group(2))
+        if end is not None and end - start <= 30:
+            years.update(range(start, end + 1))
+    for m in _EXACT_YEAR_RE.finditer(text):
+        years.add(int(m.group(1)))
+    return years
+
+
+def _parse_meta_year(updated_at: str) -> int | None:
+    m = _EXACT_YEAR_RE.search(updated_at or "")
+    return int(m.group(1)) if m else None
+
+
+def _entry_temporal_info(entry: CatalogEntry, *, current_year: int | None = None) -> dict[str, Any]:
+    now_year = current_year if current_year is not None else _current_year()
+    meta_year = _parse_meta_year(entry.updated_at)
+    data_years = sorted(_extract_years(f"{entry.title} {entry.description}"))
+    effective_year = max(data_years) if data_years else meta_year
+    if data_years and meta_year:
+        recency_year = max(data_years[-1], meta_year)
+    else:
+        recency_year = effective_year
+    age_years = (now_year - effective_year) if effective_year is not None else None
+    if age_years is None:
+        status = "unknown"
+    elif age_years <= 1:
+        status = "current"
+    elif age_years < _STALE_AGE_YEARS:
+        status = "aging"
+    else:
+        status = "stale"
+    return {
+        "updated_at": entry.updated_at or None,
+        "updated_year": meta_year,
+        "data_years": data_years,
+        "latest_year": effective_year,
+        "recency_year": recency_year,
+        "age_years": age_years,
+        "status": status,
+    }
+
+
+def parse_temporal_intent(query: str, *, current_year: int | None = None) -> dict[str, Any]:
+    """Parse temporal intent: default | latest | exact | range."""
+    now_year = current_year if current_year is not None else _current_year()
+    text = query or ""
+
+    strict_match = _STRICT_YEAR_RE.search(text)
+    if strict_match:
+        yr = int(strict_match.group(1))
+        cleaned = _TEMPORAL_STRIP_RE.sub(" ", text)
+        return {
+            "mode": "exact",
+            "strict": True,
+            "start_year": yr,
+            "end_year": yr,
+            "current_year": now_year,
+            "search_query": cleaned.strip() or text,
+        }
+
+    range_match = _YEAR_RANGE_RE.search(text)
+    if range_match:
+        start = int(range_match.group(1))
+        end = _expand_short_year(start, range_match.group(2))
+        if end is not None:
+            return {
+                "mode": "range",
+                "strict": True,
+                "start_year": start,
+                "end_year": end,
+                "current_year": now_year,
+                "search_query": text,
+            }
+
+    if _LATEST_MODE_RE.search(text):
+        cleaned = _TEMPORAL_STRIP_RE.sub(" ", text)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return {
+            "mode": "latest",
+            "strict": False,
+            "start_year": None,
+            "end_year": now_year,
+            "current_year": now_year,
+            "search_query": cleaned or text,
+        }
+
+    exact_years = [int(m.group(1)) for m in _EXACT_YEAR_RE.finditer(text)]
+    if exact_years:
+        yr = max(exact_years)
+        return {
+            "mode": "exact",
+            "strict": True,
+            "start_year": yr,
+            "end_year": yr,
+            "current_year": now_year,
+            "search_query": text,
+        }
+
+    return {
+        "mode": "default",
+        "strict": False,
+        "start_year": None,
+        "end_year": None,
+        "current_year": now_year,
+        "search_query": text,
+    }
+
+
+def _matches_period(entry: CatalogEntry, intent: dict[str, Any]) -> bool:
+    """Return True if *entry* covers the explicitly requested year/range."""
+    start = intent.get("start_year")
+    end = intent.get("end_year")
+    if start is None or end is None:
+        return True
+    info = _entry_temporal_info(entry, current_year=intent["current_year"])
+    data_years: list[int] = info["data_years"]
+    # Prefer explicit content coverage years so re-uploaded old tables (e.g. Census 2011)
+    # do not falsely match a requested newer year.
+    if data_years:
+        return any(start <= y <= end for y in data_years)
+    meta_year = info["updated_year"]
+    if meta_year is not None:
+        return start <= meta_year <= end
+    return False
+
+
+def _annotate_freshness(
+    entry: CatalogEntry, intent: dict[str, Any]
+) -> tuple[dict[str, Any], str | None]:
+    now_year = intent["current_year"]
+    info = _entry_temporal_info(entry, current_year=now_year)
+    latest_year = info["latest_year"]
+    age = info["age_years"]
+    mode = intent["mode"]
+
+    freshness = {
+        "updated_at": info["updated_at"],
+        "updated_year": info["updated_year"],
+        "data_years": info["data_years"],
+        "latest_year": latest_year,
+        "age_years": age,
+        "status": info["status"],
+        "requested_period": {
+            "mode": mode,
+            "start_year": intent["start_year"],
+            "end_year": intent["end_year"],
+        },
+    }
+
+    warning: str | None = None
+    if mode == "latest":
+        if latest_year is None:
+            warning = (
+                f"No update or coverage year metadata; cannot confirm coverage through {now_year}."
+            )
+        elif latest_year < now_year:
+            gap = now_year - latest_year
+            unit = "year" if gap == 1 else "years"
+            warning = (
+                f"Latest available match only reaches {latest_year} "
+                f"({gap} {unit} behind {now_year}); requested up to current year."
+            )
+    elif mode == "range":
+        end = intent["end_year"]
+        if latest_year is not None and end is not None and latest_year < end:
+            warning = (
+                f"Partial coverage: requested {intent['start_year']}-{end}, "
+                f"but this dataset only reaches {latest_year}."
+            )
+    elif mode == "default":
+        if latest_year is None:
+            warning = "No update or coverage year metadata; verify recency before citing."
+        elif age is not None and age >= _STALE_AGE_YEARS:
+            warning = (
+                f"Dataset appears stale (latest year {latest_year}, "
+                f"{age} years behind {now_year}). Verify whether a newer release exists."
+            )
+    return freshness, warning
+
+
+def _rank_adjustment(
+    entry: CatalogEntry, *, current_year: int | None = None, recency_weight: float = 2.0
+) -> float:
+    """Return a BM25 adjustment (lower is better) favoring verified, recent UUID datasets."""
+    now_year = current_year if current_year is not None else _current_year()
     has_meta = bool((entry.ministry or "").strip() or (entry.sector or "").strip())
     is_uuid = is_uuid_resource_id(entry.resource_id)
     adj = 0.0
@@ -561,6 +790,15 @@ def _rank_adjustment(entry: CatalogEntry) -> float:
         adj -= 3.0
     if entry.total_records == 0:
         adj += 30.0
+
+    # Combine provenance with recency (from updated/created metadata or covered title years).
+    info = _entry_temporal_info(entry, current_year=now_year)
+    recency_year = info["recency_year"]
+    if recency_year is not None:
+        age = max(0, now_year - recency_year)
+        adj += min(age, 15) * recency_weight
+    else:
+        adj += 10.0 * (recency_weight / 2.0)
     return adj
 
 
@@ -594,12 +832,16 @@ def _search_cache(
     *,
     sector: str | None = None,
     ministry: str | None = None,
+    current_year: int | None = None,
 ) -> list[CatalogEntry]:
-    tokens = _tokens(query)
+    intent = parse_temporal_intent(query, current_year=current_year)
+    effective_query = intent["search_query"]
+    tokens = _tokens(effective_query)
     if not tokens:
         return []
 
-    fetch_limit = min(max(limit * 4, 40), 200)
+    recency_weight = 4.0 if intent["mode"] == "latest" else 2.0
+    fetch_limit = min(max(limit * 6, 60), 300)
     params = {
         "sector": _literal_like(sector.strip().lower()) if sector and sector.strip() else None,
         "ministry": _literal_like(ministry.strip().lower()) if ministry and ministry.strip() else None,
@@ -627,17 +869,22 @@ def _search_cache(
             entry = _rows_to_entries([row[:9]])[0]
             if entry.resource_id in seen_ids or is_junk_entry(entry):
                 continue
+            if intent["strict"] and not _matches_period(entry, intent):
+                continue
             seen_ids.add(entry.resource_id)
             raw_score = float(row[9]) if len(row) > 9 and row[9] is not None else 0.0
-            target.append((raw_score + _rank_adjustment(entry), entry))
+            adj = _rank_adjustment(
+                entry, current_year=intent["current_year"], recency_weight=recency_weight
+            )
+            target.append((raw_score + adj, entry))
 
     try:
         # Pass 1: exact/prefix AND, then OR fallback on original tokens
-        and_query = _sanitize_fts_query(query, mode="and", prefix=True)
+        and_query = _sanitize_fts_query(effective_query, mode="and", prefix=True)
         rows = conn.execute(fts_sql, {**params, "query": and_query}).fetchall()
         _collect(rows, ranked_pass1)
         if not ranked_pass1 and len(tokens) > 1:
-            or_query = _sanitize_fts_query(query, mode="or", prefix=True)
+            or_query = _sanitize_fts_query(effective_query, mode="or", prefix=True)
             rows = conn.execute(fts_sql, {**params, "query": or_query}).fetchall()
             _collect(rows, ranked_pass1)
 
@@ -649,7 +896,7 @@ def _search_cache(
                 syn_rows = conn.execute(fts_sql, {**params, "query": syn_query}).fetchall()
                 _collect(syn_rows, ranked_pass2)
     except sqlite3.OperationalError:
-        like_term = _literal_like(query.strip())
+        like_term = _literal_like(effective_query.strip())
         rows = conn.execute(
             "SELECT c.resource_id, c.title, c.description, c.ministry, c.sector, "
             "c.updated_at, c.field_names, c.total_records, c.source "
@@ -661,8 +908,11 @@ def _search_cache(
             {**params, "query": like_term},
         ).fetchall()
         for entry in _rows_to_entries(rows):
-            if not is_junk_entry(entry):
-                ranked_pass1.append((_rank_adjustment(entry), entry))
+            if not is_junk_entry(entry) and (not intent["strict"] or _matches_period(entry, intent)):
+                adj = _rank_adjustment(
+                    entry, current_year=intent["current_year"], recency_weight=recency_weight
+                )
+                ranked_pass1.append((adj, entry))
 
     ranked_pass1.sort(key=lambda item: item[0])
     ranked_pass2.sort(key=lambda item: item[0])
@@ -799,6 +1049,7 @@ def search_local(
     sector: str | None = None,
     ministry: str | None = None,
     db_path: Path | None = None,
+    current_year: int | None = None,
 ) -> list[CatalogEntry]:
     """Search the local seed/cached catalog by keyword with BM25 ranking."""
     with _DB_LOCK:
@@ -806,7 +1057,9 @@ def search_local(
         try:
             _init_cache(conn)
             _ensure_seed(conn)
-            return _search_cache(conn, query, limit, sector=sector, ministry=ministry)
+            return _search_cache(
+                conn, query, limit, sector=sector, ministry=ministry, current_year=current_year
+            )
         finally:
             conn.close()
 
@@ -852,19 +1105,27 @@ async def search(
     *,
     sector: str | None = None,
     ministry: str | None = None,
+    current_year: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Combined search: query local SQLite FTS5 once (off the event loop),
-    then optionally query the remote API with a 5s timeout without re-scanning
-    the local index on failure."""
+    """Combined search prioritizing recency by default, strict year/range matching,
+    and freshness/coverage warnings for stale or incomplete coverage."""
+    intent = parse_temporal_intent(query, current_year=current_year)
+    effective_query = intent["search_query"]
+    recency_weight = 4.0 if intent["mode"] == "latest" else 2.0
     pool_size = min(100, max(20, limit * 4))
     local_results = await asyncio.to_thread(
-        search_local, query, pool_size, sector=sector, ministry=ministry
+        search_local,
+        query,
+        pool_size,
+        sector=sector,
+        ministry=ministry,
+        current_year=intent["current_year"],
     )
     degraded = None
     remote_results: list[CatalogEntry] = []
     try:
         remote_results = await asyncio.wait_for(
-            search_remote(query, limit=pool_size, fallback_local=False),
+            search_remote(effective_query, limit=pool_size, fallback_local=False),
             timeout=5.0,
         )
     except Exception as exc:
@@ -887,7 +1148,7 @@ async def search(
             and (not ministry_l or ministry_l in e.ministry.lower())
         ]
 
-    terms = _tokens(query)
+    terms = _tokens(effective_query)
 
     def priority(entry: CatalogEntry) -> tuple[float, ...]:
         title = _tokens(entry.title)
@@ -896,8 +1157,26 @@ async def search(
             return any(w == term or (" " not in term and w.startswith(term)) for w in words)
         title_hits = sum(matches(term, title) for term in terms)
         hits = sum(matches(term, title + metadata) for term in terms)
-        return (entry.total_records == 0, -hits, _rank_adjustment(entry) - 4 * title_hits,
-                -(entry.total_records is not None and entry.total_records > 0))
+        info = _entry_temporal_info(entry, current_year=intent["current_year"])
+        recency_year = info["recency_year"] or 0
+        adj = _rank_adjustment(
+            entry, current_year=intent["current_year"], recency_weight=recency_weight
+        )
+        if intent["mode"] == "latest":
+            return (
+                entry.total_records == 0,
+                -recency_year,
+                -hits,
+                adj - 4 * title_hits,
+                -(entry.total_records is not None and entry.total_records > 0),
+            )
+        return (
+            entry.total_records == 0,
+            -hits,
+            adj - 4 * title_hits,
+            -recency_year,
+            -(entry.total_records is not None and entry.total_records > 0),
+        )
 
     merged: dict[str, CatalogEntry] = {}
     for entry in local_results + remote_results:
@@ -908,12 +1187,25 @@ async def search(
                 for key, value in asdict(entry).items()
             })
         merged[entry.resource_id] = entry
-    if degraded and not merged:
+
+    candidates = list(merged.values())
+    if intent["strict"]:
+        candidates = [e for e in candidates if _matches_period(e, intent)]
+
+    if degraded and not candidates and not (intent["strict"] and merged):
         raise UpstreamError(degraded, f"Catalog discovery incomplete: {degraded}; no local matches.")
-    results = [e.to_dict() for e in sorted(merged.values(), key=priority)[:limit]]
-    if degraded:
-        for result in results:
-            result["discovery_status"] = {"scope": "local_only", "reason": degraded}
+
+    ranked = sorted(candidates, key=priority)[:limit]
+    results: list[dict[str, Any]] = []
+    for entry in ranked:
+        item = entry.to_dict()
+        freshness, warning = _annotate_freshness(entry, intent)
+        item["freshness"] = freshness
+        if warning:
+            item["coverage_warning"] = warning
+        if degraded:
+            item["discovery_status"] = {"scope": "local_only", "reason": degraded}
+        results.append(item)
     return results
 
 

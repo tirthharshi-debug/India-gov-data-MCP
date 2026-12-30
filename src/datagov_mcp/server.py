@@ -335,8 +335,14 @@ async def search_catalog(
     sector: str | None = None,
     ministry: str | None = None,
 ) -> list[dict[str, Any]] | dict[str, Any]:
-    """Search data.gov.in for datasets by keyword.
+    """Search data.gov.in for datasets by keyword, prioritizing recency by default.
 
+    Default (no year): boosts the newest datasets using updated/created metadata
+    and verified ministry/sector provenance. Explicit year or range (e.g.
+    ``only 2020``, ``2019-2024``): strictly filters to matching periods so stale
+    tables are never passed off as matching. ``till now`` / ``latest``: maximizes
+    recency ranking and flags any gap behind the current year in ``freshness``
+    and ``coverage_warning``. Always check ``coverage_warning`` before citing.
     Uses exact/prefix FTS5 matching first, then domain synonym expansion when
     needed. Optionally filter by ``sector`` or ``ministry``.
     """
