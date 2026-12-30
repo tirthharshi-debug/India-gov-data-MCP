@@ -129,12 +129,18 @@ def _is_remote_http_mode() -> bool:
 
 
 def _api_key() -> str:
-    key = _request_api_key.get().strip()
-    if not key and (
-        not _in_http_request.get() or os.getenv("DATA_GOV_ALLOW_ENV_KEY_OVER_HTTP") == "1"
-    ):
-        key = os.getenv("DATA_GOV_API_KEY", "").strip()
+    key = _request_api_key.get().strip().strip("\"'").strip()
+    env_key = os.getenv("DATA_GOV_API_KEY", "").strip().strip("\"'").strip()
+    allow_env_http = os.getenv("DATA_GOV_ALLOW_ENV_KEY_OVER_HTTP") == "1"
+    if not key and (not _in_http_request.get() or allow_env_http):
+        key = env_key
     if not key:
+        if _in_http_request.get() and env_key and not allow_env_http:
+            raise MissingApiKeyError(
+                "HTTP requests require a per-request API key header "
+                "(Authorization: Bearer / X-API-Key). Server DATA_GOV_API_KEY is set "
+                "but disabled over HTTP; set DATA_GOV_ALLOW_ENV_KEY_OVER_HTTP=1 to enable fallback."
+            )
         raise MissingApiKeyError(
             "DATA_GOV_API_KEY is not set. "
             "Get a free key at https://www.data.gov.in/ and set it in "
