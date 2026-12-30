@@ -1,22 +1,4 @@
-"""
-FastMCP server exposing 6 tools for India's Open Government Data portal.
-
-Each tool is documented with rich docstrings so that an AI agent (Claude,
-GPT, etc.) can discover datasets, inspect schemas, fetch records, run exact
-aggregations, join datasets on geography, and produce citations, all
-without hallucinating math or guessing column names.
-
-Usage
------
-    # Run directly
-    python -m datagov_mcp.server
-
-    # Or via the installed entry-point
-    india-gov-data-mcp
-
-    # Inspect with FastMCP
-    fastmcp list src/datagov_mcp/server.py
-"""
+"""FastMCP server exposing 9 tools, 3 prompts, and 4 resources for India's data.gov.in portal."""
 
 from __future__ import annotations
 

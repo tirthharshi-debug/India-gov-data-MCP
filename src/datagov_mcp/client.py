@@ -1,15 +1,4 @@
-"""
-Async HTTP client for the ``api.data.gov.in`` REST API.
-
-Features
---------
-* Bounded concurrent auto-pagination past the 100-row-per-request limit with
-  partial-result preservation on mid-stream page failure.
-* Redacts ``api-key`` query parameters from logs and exception messages.
-* Fails fast on non-retryable 4xx errors and respects ``Retry-After`` on 429.
-* Guards against non-JSON / HTML 200 responses from WAF/proxy layers.
-* Uses per-request HTTP credentials, with server-key fallback only by opt-in.
-"""
+"""Async HTTP client for ``api.data.gov.in`` with bounded pagination, secret redaction, and retry handling."""
 
 from __future__ import annotations
 

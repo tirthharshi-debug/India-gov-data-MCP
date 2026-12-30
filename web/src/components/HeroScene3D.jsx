@@ -23,9 +23,7 @@ const STATE_RELIEF_DEPTH = {
   "IN-PY": 0.42,
 };
 
-// Invisible raycast padding for real tiny island/micro-UTs only.
-// Pick logic prioritizes micro enclave pads (IN-DD / IN-DN) inside their compact
-// footprint so they are easy to click without shadowing Gujarat or Maharashtra.
+// Raycast padding for tiny micro-UTs; pick logic prioritizes IN-DD/IN-DN.
 const MICRO_HIT_PADDING = {
   "IN-LD": 0.48,
   "IN-CH": 0.22,
@@ -50,11 +48,7 @@ function signedArea(pts) {
   return a * 0.5;
 }
 
-/**
- * Parse straight-line SVG path data (M, m, L, l, Z, z) from indiaPaths.js
- * into cleaned CCW polygon arrays in local map coordinates.
- * Preserves strictly Indian territory (all 36 states/UTs incl. Lakshadweep & A&N).
- */
+/** Parse straight-line SVG paths (M/L/Z) into CCW polygons in map coordinates. */
 function parseRegionPolygons(d) {
   const tokens = d.match(/[MLZmlz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
   if (!tokens) return [];
@@ -225,13 +219,7 @@ const MICRO_HIT_OFFSET = {
   "IN-DN": { x: -0.34, y: -0.04 },
 };
 
-/**
- * Clean matte LIGHT architectural atlas backdrop plate (Civic Cobalt palette):
- * - Focused gallery spotlight lifting the 3D India relief on the left
- * - Slightly quieter cool slate-mist tone on the right text side
- * - Crisp navy-slate cartographic hairlines & quiet `+` registration ticks
- * - Zero heavy loops, near-zero GPU cost
- */
+/** Matte light atlas backdrop plate with left relief spotlight and cartographic grid. */
 function buildAtlasPlate() {
   const geom = new THREE.PlaneGeometry(140, 110, 1, 1);
   geom.rotateX(-Math.PI / 2);

@@ -1,17 +1,4 @@
-"""
-CLI catalog indexer for ``data.gov.in`` datasets.
-
-Fetches catalog resource listings from ``api.data.gov.in`` (using the shared
-HTTP/1.1 + browser ``User-Agent`` client with 45s default ``/lists`` timeout
-and ``Retry-After`` handling) and incrementally upserts them into the local
-SQLite FTS5 catalog cache.
-
-Usage
------
-    datagov-sync-catalog --pages 10
-    datagov-sync-catalog --pages 5 --query agriculture --db-path ./catalog.db
-    datagov-sync-catalog --sector-weighted --finalize --db-path ./catalog_snapshot.db
-"""
+"""CLI indexer (``datagov-sync-catalog``) syncing ``api.data.gov.in`` listings into SQLite FTS5."""
 
 from __future__ import annotations
 
@@ -284,23 +271,6 @@ def finalize_snapshot(db_path: Path | str) -> dict[str, Any]:
         "row_count": int(row_count),
         "file_size_bytes": path.stat().st_size,
     }
-
-
-async def sync_catalog(
-    pages: int = 10,
-    query: str = "",
-    *,
-    db_path: Path | str | None = None,
-    resume: bool = True,
-) -> int:
-    """Fetch catalog pages and return the count of newly inserted unique datasets."""
-    stats = await sync_catalog_with_stats(
-        pages=pages,
-        query=query,
-        db_path=db_path,
-        resume=resume,
-    )
-    return stats["inserted"]
 
 
 def main(argv: list[str] | None = None) -> None:

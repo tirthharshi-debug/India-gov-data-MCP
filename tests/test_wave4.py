@@ -10,11 +10,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from datagov_mcp import catalog, indexer, server
+from datagov_mcp import indexer, server
 from datagov_mcp.analytics import compute_time_series_summary
-from datagov_mcp.catalog import CatalogEntry, _connect, _init_cache, _upsert_entries_stats, get_sector_counts, search_local
+from datagov_mcp.catalog import CatalogEntry, _connect, _init_cache, _upsert_entries_stats, search_local
 from datagov_mcp.client import _request_api_key
-from datagov_mcp.indexer import finalize_snapshot, sync_catalog_with_stats, sync_sector_weighted
+from datagov_mcp.indexer import finalize_snapshot, sync_sector_weighted
 
 
 class TestAnnotationsPromptsResourcesWave4:

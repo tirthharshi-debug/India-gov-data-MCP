@@ -1,12 +1,4 @@
-"""
-In-memory DuckDB analytics engine for deterministic aggregations.
-
-Loads a list of records into a transient DuckDB table, runs exact
-``SUM``, ``AVG``, ``MIN``, ``MAX``, or ``COUNT`` queries grouped by
-one or more columns, and returns structured results.  Also supports
-geographic joins across two datasets using normalized state/district
-columns.
-"""
+"""In-memory DuckDB engine for deterministic aggregations, joins, and time-series summaries."""
 
 from __future__ import annotations
 

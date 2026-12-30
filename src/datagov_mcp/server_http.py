@@ -1,24 +1,7 @@
-"""
-Remote Streamable HTTP ASGI server for ``india-gov-data-mcp``.
+"""Remote Streamable HTTP ASGI gateway for ``india-gov-data-mcp`` at ``/mcp``.
 
-Exposes the FastMCP server at ``/mcp`` with:
-* Per-request API key extraction (``Authorization: Bearer <key>``,
-  ``X-Data-Gov-Api-Key``, or ``X-API-Key``). Environment fallback requires
-  explicit ``DATA_GOV_ALLOW_ENV_KEY_OVER_HTTP=1``.
-* Remote HTTP mode flag so ``export_dataset`` returns inline CSV/JSON instead
-  of writing tenant-shared files to disk.
-* CORS / OPTIONS preflight handling for browser-based MCP inspectors.
-* Lightweight per-IP sliding-window rate limiting (``/health`` exempted).
-
-Set DATA_GOV_TRUSTED_PROXIES to the number of forwarding proxies between
-the client and the socket (one on Render, zero elsewhere by default).
-DATA_GOV_CORS_ORIGINS and DATA_GOV_ALLOWED_HOSTS take comma-separated lists.
-
-Usage
------
-    python -m datagov_mcp.server_http
-    # or:
-    uvicorn datagov_mcp.server_http:app --host 0.0.0.0 --port 8000
+Config env vars: ``DATA_GOV_ALLOW_ENV_KEY_OVER_HTTP``, ``DATA_GOV_TRUSTED_PROXIES``,
+``DATA_GOV_CORS_ORIGINS``, ``DATA_GOV_ALLOWED_HOSTS``.
 """
 
 from __future__ import annotations
@@ -90,7 +73,7 @@ def _extract_api_key(headers: Iterable[tuple[bytes, bytes]]) -> str:
             while token.lower().startswith("bearer "):
                 token = token[7:].strip()
             if token.lower() == "bearer":
-                token = ""
+                continue
         if token:
             if not token.isascii() or not token.isprintable() or any(c.isspace() or c == "," for c in token):
                 raise ValueError("Invalid credential")
@@ -299,10 +282,6 @@ class HttpGatewayMiddleware:
         finally:
             _in_http_request.reset(mode_token)
             _request_api_key.reset(key_token)
-
-
-# Backwards-compatible alias for earlier imports/tests
-ApiKeyMiddleware = HttpGatewayMiddleware
 
 
 async def health(_request: Request) -> JSONResponse:

@@ -1,17 +1,4 @@
-"""
-Catalog search and local seed index for ``data.gov.in`` datasets.
-
-Features
---------
-* Configurable SQLite DB path via ``DATA_GOV_CATALOG_DB`` env var (falling back
-  to ``~/.datagov_mcp_cache.db``) with optional bundled snapshot import.
-* WAL mode, busy timeout, and thread-safe access via ``asyncio.to_thread``.
-* Incremental FTS5 updates via SQLite triggers (no full-table rebuild per write).
-* Weighted BM25 ranking, prefix matching (``*``), and ``OR`` fallback when
-  strict ``AND`` queries return 0 hits.
-* Optional freshness/schema metadata (``updated_at``, ``field_names``,
-  ``total_records``) preserved in a backwards-compatible way.
-"""
+"""SQLite FTS5 catalog search and seed index for ``data.gov.in`` datasets."""
 
 from __future__ import annotations
 

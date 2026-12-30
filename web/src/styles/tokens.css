@@ -1,11 +1,4 @@
-/* ============================================================================
- * CIVIC COBALT: 60-30-10 LIGHT SYSTEM (Light-only, unified across Hero + body)
- * ----------------------------------------------------------------------------
- *   60% Ground & Surfaces : #F8FAFC canvas · #F1F5F9 alt · #FFFFFF cards
- *   30% Ink & Structure   : #0F172A ink · #475569 secondary · #E2E8F0 hairlines
- *                           #0F172A high-contrast code slab
- *   10% Single Accent     : #2563EB Civic Cobalt · #1D4ED8 hover · #EFF6FF wash
- * ============================================================================ */
+/* Civic Cobalt 60-30-10 light theme tokens (ground #F8FAFC/#F1F5F9, ink #0F172A, accent #2563EB). */
 
 :root {
   color-scheme: light;
