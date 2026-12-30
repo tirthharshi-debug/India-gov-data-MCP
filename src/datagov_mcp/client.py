@@ -509,22 +509,27 @@ async def search_catalog_api(
     *,
     offset: int = 0,
     limit: int = 10,
+    sort_by: str = "updated_date",
+    sort_order: str = "desc",
     timeout: httpx.Timeout | float | None = None,
     retries: int = 0,
 ) -> dict[str, Any]:
-    """Search the data.gov.in catalog listing API for datasets matching
-    *query*.
+    """Search the data.gov.in ``/lists`` catalog API, newest updates first.
 
-    Uses a longer default read timeout (``CATALOG_LISTS_TIMEOUT``, 45s read)
-    so larger ``/lists`` pages (``limit=50``/``100``) do not time out prematurely.
+    Uses ``filters[title]`` (the live ``/lists`` API ignores ``?search=``) and
+    ``sort[updated_date]=desc`` with a 45s default read timeout.
     """
     params: dict[str, Any] = {
         "api-key": _api_key(),
         "format": "json",
-        "search": query,
         "offset": offset,
         "limit": min(limit, PAGE_SIZE),
     }
+    cleaned = (query or "").strip()
+    if cleaned:
+        params["filters[title]"] = cleaned
+    if sort_by and sort_order in {"asc", "desc"}:
+        params[f"sort[{sort_by}]"] = sort_order
     effective_timeout = (
         CATALOG_LISTS_TIMEOUT
         if timeout is None

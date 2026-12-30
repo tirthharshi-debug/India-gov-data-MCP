@@ -610,10 +610,7 @@ def _entry_temporal_info(entry: CatalogEntry, *, current_year: int | None = None
     meta_year = _parse_meta_year(entry.updated_at)
     data_years = sorted(_extract_years(f"{entry.title} {entry.description}"))
     effective_year = max(data_years) if data_years else meta_year
-    if data_years and meta_year:
-        recency_year = max(data_years[-1], meta_year)
-    else:
-        recency_year = effective_year
+    recency_year = effective_year
     age_years = (now_year - effective_year) if effective_year is not None else None
     if age_years is None:
         status = "unknown"

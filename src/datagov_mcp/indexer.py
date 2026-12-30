@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 
 from datagov_mcp._paths import reject_links
 from datagov_mcp.catalog import (
+    SEED_INDEX,
     CatalogEntry,
     _connect,
     _ensure_seed,
@@ -28,22 +29,29 @@ from datagov_mcp.client import PAGE_SIZE, search_catalog_api
 
 logger = logging.getLogger(__name__)
 
-# Curated high-demand domain queries and default page budgets for balanced snapshots
+# Single-keyword domain queries ordered by updated_date desc on /lists.
+# Core topics requested for balanced, recent snapshots.
 SECTOR_WEIGHTED_QUERIES: list[tuple[str, int]] = [
-    ("mandi prices", 3),
-    ("road accidents", 3),
+    ("health", 3),
+    ("education", 3),
+    ("finance", 2),
+    ("agriculture", 2),
+    ("water", 2),
+    ("economy", 2),
+    ("census", 2),
+    ("nfhs", 2),
+    ("udise", 2),
+    ("ayushman", 2),
+    ("budget", 2),
+    ("employment", 2),
     ("literacy", 2),
-    ("literacy rate census", 2),
-    ("education budget", 2),
-    ("health hospital", 3),
-    ("NFHS health", 3),
-    ("SRS sample registration", 2),
-    ("air quality AQI", 3),
+    ("srs", 1),
+    ("mandi", 2),
+    ("air quality", 2),
     ("rainfall", 2),
-    ("GDP", 2),
-    ("census population", 2),
-    ("railways", 2),
-    ("electricity power", 2),
+    ("accident", 2),
+    ("railway", 2),
+    ("electricity", 2),
 ]
 
 
@@ -107,6 +115,7 @@ async def sync_catalog_with_stats(
     resume: bool = True,
     max_consecutive_failures: int = 3,
     page_retries: int = 2,
+    page_delay: float = 0.0,
 ) -> dict[str, int]:
     """Fetch up to *pages* pages of catalog listings and upsert into SQLite FTS5."""
     target_path = Path(db_path) if db_path is not None else get_db_path()
@@ -197,6 +206,8 @@ async def sync_catalog_with_stats(
                         break
                 except (TypeError, ValueError):
                     pass
+            if page_delay > 0 and page + 1 < pages:
+                await asyncio.sleep(page_delay)
     finally:
         stats["unique_records_seen"] = len(seen_ids)
         conn.close()
@@ -211,6 +222,7 @@ async def sync_sector_weighted(
     resume: bool = True,
     max_consecutive_failures: int = 3,
     page_retries: int = 2,
+    page_delay: float = 0.0,
 ) -> dict[str, Any]:
     """Run curated high-demand domain queries into a single deduplicated DB."""
     plan = queries if queries is not None else SECTOR_WEIGHTED_QUERIES
@@ -234,10 +246,64 @@ async def sync_sector_weighted(
             resume=resume,
             max_consecutive_failures=max_consecutive_failures,
             page_retries=page_retries,
+            page_delay=page_delay,
         )
         for key in ("pages_attempted", "pages_succeeded", "pages_failed", "inserted", "updated", "rejected_entries", "raw_records_seen"):
             totals[key] += st[key]
     return totals
+
+
+def freshness_report(db_path: Path | str) -> dict[str, Any]:
+    """Compute integrity and year-bucket freshness stats for a catalog snapshot."""
+    path = Path(db_path)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    try:
+        integrity = conn.execute("PRAGMA integrity_check;").fetchall()
+        if integrity != [("ok",)]:
+            raise RuntimeError(f"SQLite integrity check failed: {integrity}")
+        total = int(conn.execute("SELECT COUNT(*) FROM catalog").fetchone()[0])
+        oldest, newest = conn.execute(
+            "SELECT MIN(updated_at), MAX(updated_at) FROM catalog WHERE updated_at != ''"
+        ).fetchone()
+        b_2023_2026 = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM catalog WHERE SUBSTR(updated_at, 1, 4) BETWEEN '2023' AND '2026'"
+            ).fetchone()[0]
+        )
+        b_2019_2022 = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM catalog WHERE SUBSTR(updated_at, 1, 4) BETWEEN '2019' AND '2022'"
+            ).fetchone()[0]
+        )
+        b_pre_2019 = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM catalog WHERE updated_at != '' AND SUBSTR(updated_at, 1, 4) < '2019'"
+            ).fetchone()[0]
+        )
+        undated = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM catalog WHERE updated_at IS NULL OR updated_at = ''"
+            ).fetchone()[0]
+        )
+        # Smoke-check FTS5 index consistency
+        fts_ok = conn.execute("SELECT COUNT(*) FROM catalog_fts").fetchone()[0] == total
+    finally:
+        conn.close()
+    if not fts_ok:
+        raise RuntimeError("FTS5 row count does not match catalog table.")
+    return {
+        "db_path": str(path),
+        "total_rows": total,
+        "oldest_updated_at": oldest,
+        "newest_updated_at": newest,
+        "buckets": {
+            "2023-2026": b_2023_2026,
+            "2019-2022": b_2019_2022,
+            "pre-2019": b_pre_2019,
+            "undated": undated,
+        },
+        "file_size_bytes": path.stat().st_size,
+    }
 
 
 def finalize_snapshot(db_path: Path | str) -> dict[str, Any]:
@@ -318,51 +384,87 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Drop sync_state, switch out of WAL mode, and VACUUM the DB for packaging.",
     )
+    parser.add_argument(
+        "--page-delay",
+        type=float,
+        default=0.35,
+        help="Seconds to pause between page requests for polite rate limiting (default: 0.35).",
+    )
+    parser.add_argument(
+        "--atomic-swap",
+        action="store_true",
+        help="Build into a temporary DB, verify integrity + FTS5, finalize, then replace --db-path.",
+    )
     args = parser.parse_args(argv)
 
     load_dotenv()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(name)s | %(message)s")
     target_db = Path(args.db_path) if args.db_path.strip() else get_db_path()
+    build_db = target_db.with_suffix(target_db.suffix + ".tmp") if args.atomic_swap else target_db
+    if args.atomic_swap:
+        reject_links(target_db.absolute())
+        reject_links(build_db.absolute())
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(f"{build_db}{suffix}")
+            if candidate.exists():
+                candidate.unlink()
+        seed_conn = _connect(build_db)
+        try:
+            _init_cache(seed_conn)
+            _upsert_entries_stats(seed_conn, SEED_INDEX)
+        finally:
+            seed_conn.close()
 
     if args.sector_weighted:
         stats = asyncio.run(
             sync_sector_weighted(
-                db_path=target_db,
-                resume=not args.fresh,
+                db_path=build_db,
+                resume=not args.fresh and not args.atomic_swap,
                 max_consecutive_failures=max(1, args.max_failures),
+                page_delay=max(0.0, args.page_delay),
             )
         )
         print(
             f"Sector-weighted sync results: {stats['inserted']} inserted, "
             f"{stats['updated']} updated across {stats['queries_run']} queries "
-            f"(pages ok={stats['pages_succeeded']}, failed={stats['pages_failed']}, DB: {target_db})"
+            f"(pages ok={stats['pages_succeeded']}, failed={stats['pages_failed']}, DB: {build_db})"
         )
     else:
         stats = asyncio.run(
             sync_catalog_with_stats(
                 pages=max(1, args.pages),
                 query=args.query,
-                db_path=target_db,
-                resume=not args.fresh,
+                db_path=build_db,
+                resume=not args.fresh and not args.atomic_swap,
                 max_consecutive_failures=max(1, args.max_failures),
+                page_delay=max(0.0, args.page_delay),
             )
         )
         print(
             f"Catalog sync results: {stats['inserted']} inserted, {stats['updated']} updated, "
             f"{stats['unique_records_seen']} unique seen "
             f"(pages ok={stats['pages_succeeded']}, failed={stats['pages_failed']}, "
-            f"next_offset={stats['next_offset']}, DB: {target_db})"
+            f"next_offset={stats['next_offset']}, DB: {build_db})"
         )
 
     if not stats["pages_succeeded"]:
         raise SystemExit("Catalog sync failed: no pages were successfully indexed.")
 
-    if args.finalize:
-        summary = finalize_snapshot(target_db)
+    if args.finalize or args.atomic_swap:
+        summary = finalize_snapshot(build_db)
         print(
             f"Snapshot finalized: {summary['row_count']} rows, "
             f"{summary['file_size_bytes']} bytes ({summary['db_path']})"
         )
+        report = freshness_report(build_db)
+        print(
+            f"Freshness report: total={report['total_rows']} | "
+            f"oldest={report['oldest_updated_at']} | newest={report['newest_updated_at']} | "
+            f"buckets={report['buckets']}"
+        )
+        if args.atomic_swap:
+            os.replace(build_db, target_db)
+            print(f"Atomically swapped verified snapshot into {target_db}")
 
 
 if __name__ == "__main__":
