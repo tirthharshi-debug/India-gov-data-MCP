@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowRight, ArrowUpRight, Github } from "lucide-react";
 import { motion } from "motion/react";
 import { LINKS } from "../data.js";
-import ParallaxMark from "./ParallaxMark.jsx";
+import KynesMark from "./KynesMark.jsx";
 import HeroScene3D from "./HeroScene3D.jsx";
 
 export function Navigation() {
@@ -19,8 +19,8 @@ export function Navigation() {
     <header className={`nav${scrolled ? " is-scrolled" : ""}`}>
       <div className="container nav-inner">
         <a href="#top" className="brand">
-          <ParallaxMark />
-          Parallax
+          <KynesMark />
+          Kynes
         </a>
         <nav className="nav-links" aria-label="Primary">
           <a href="#setup">Setup</a>

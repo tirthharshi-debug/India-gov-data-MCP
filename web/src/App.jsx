@@ -2,7 +2,7 @@ import { ArrowUp } from "lucide-react";
 import { LINKS } from "./data.js";
 
 import { Hero, Navigation } from "./components/Hero.jsx";
-import ParallaxMark from "./components/ParallaxMark.jsx";
+import KynesMark from "./components/KynesMark.jsx";
 import { ReferenceSection } from "./components/ReferenceSection.jsx";
 import { SetupSection } from "./components/SetupSection.jsx";
 import { WhyLayerGrid } from "./components/WhyLayerSection.jsx";
@@ -32,8 +32,8 @@ export default function App() {
           <div className="footer-top">
             <div className="footer-brand-block">
               <a href="#top" className="footer-brand">
-                <ParallaxMark />
-                <span>Parallax</span>
+                <KynesMark />
+                <span>Kynes</span>
               </a>
               <p className="footer-summary">
                 Released under the MIT License. Data belongs to respective ministries

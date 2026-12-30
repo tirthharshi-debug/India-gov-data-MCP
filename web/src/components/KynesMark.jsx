@@ -1,3 +1,3 @@
-export default function ParallaxMark() {
+export default function KynesMark() {
   return <img src="/favicon.svg" width="38" height="38" alt="" />;
 }
