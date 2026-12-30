@@ -36,8 +36,7 @@ export default function App() {
                 <span>Kynes</span>
               </a>
               <p className="footer-summary">
-                Released under the MIT License. Data belongs to respective ministries
-                on data.gov.in.
+                MIT License. Shows the latest data available on data.gov.in. Not government-affiliated.
               </p>
             </div>
 
